@@ -232,3 +232,7 @@ Do not let Git or an editor change the line ends of the scripts, this breaks the
 
 This is a community tool. It is not a product of Microsoft and comes without support or warranty. Test it on a test device first.
 Reports, lists of changes and the database can contain device names, user names and app names. Do not publish them. `.gitignore` keeps these folders out of the repository.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
