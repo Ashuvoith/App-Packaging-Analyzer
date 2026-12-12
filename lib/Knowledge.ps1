@@ -10,6 +10,8 @@ $script:Url = @{
     AddWin32 = 'https://learn.microsoft.com/en-us/intune/app-management/deployment/add-win32'
     System   = 'https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes'
     Winget   = 'https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-manager/winget/returnCodes.md'
+    Store    = 'https://learn.microsoft.com/en-us/intune/app-management/deployment/add-microsoft-store'
+    CmCodes  = 'https://learn.microsoft.com/en-us/intune/configmgr/tenant-attach/app-install-error-reference'
     Psadt    = 'https://psappdeploytoolkit.com/docs/reference/exit-codes'
     States   = 'https://msendpointmgr.com/2023/08/28/win32-app-state-messages-demystified/'
     Grs      = 'https://msendpointmgr.com/2026/11/22/deep-dive-how-intune-grs-retries-required-and-failed-apps/'
@@ -47,7 +49,7 @@ Add-Kb 'W1460' 'Timed out' 'The operation took longer than allowed.' @('Check if
 
 # --- Windows Installer ------------------------------------------------------------------------------------
 Add-Kb 'W1601' 'Windows Installer service not reachable' 'The Windows Installer service could not be accessed.' @('Restart the device and try again.', 'Check that the msiserver service is not disabled.') $Url.Msi
-Add-Kb 'W1602' 'Installation cancelled' 'Windows Installer reports that the user cancelled the installation.' @('Use fully silent switches (/qn for MSI).', 'Look for a prompt or a close-applications dialog that timed out.') $Url.Msi
+Add-Kb 'W1602' 'Installation cancelled' 'Windows Installer reports that the user cancelled the installation.' @('Use fully silent switches (/qn for MSI).', 'Look for a prompt or a close-applications dialog that timed out.', 'PSAppDeployToolkit 4 also returns 1602 when the user deferred the installation (version 3 used 60012).') $Url.Msi
 Add-Kb 'W1603' 'Fatal error during installation' 'Windows Installer rolled the installation back. 1603 is the result, not the cause. The cause is the first "Return value 3" in the verbose MSI log.' @(
     'Read the MSI log findings in this report.',
     'No MSI log? Add /l*v "C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\MyApp.log" to the install command.',
@@ -81,6 +83,15 @@ Add-Kb 'H0x87D1041C' 'Installed, but not detected' 'The installer reported succe
     'For apps that update themselves use "greater than or equal", not "equals".',
     'Check the 32-bit setting of the rule.',
     'If the installer starts a second process and returns early, let your script wait for it.') $Url.Intune
+Add-Kb 'H0x87D00324' 'Installed, but not detected' 'The installer reported success, but the detection method of Configuration Manager did not find the app afterwards.' @(
+    'Compare the detection method of the deployment type with what is really on the device. AppDiscovery.log shows what was checked.',
+    'If the installer starts a second process and returns early, let your script wait for it.') $Url.CmCodes
+Add-Kb 'H0x87D00325' 'Uninstalled, but still detected' 'The uninstall command reported success, but the detection method of Configuration Manager still finds the app.' @(
+    'Check if the uninstall command removes exactly what the detection method looks for.') $Url.CmCodes
+Add-Kb 'H0x87D30017' 'Package not found in the Microsoft Store' 'Intune searched the Microsoft Store for the app, but the Store did not return a package with this ID. Either the app is not in the Store any more, or the Store does not offer it for the region of this device.' @(
+    'Search for the package on this device: winget search --id <package id> --source msstore',
+    'Check the region of the device: Get-WinHomeLocation. Compare with a device where the app works.',
+    'If the app is not in the Store any more, remove the assignment in Intune, or deploy the app as Win32 or MSIX.') $Url.Store
 Add-Kb 'H0x87D30065' 'Content information could not be retrieved' 'Intune did not get the download details of the app content.' @('Check internet access and proxy for the SYSTEM account.', 'Upload the .intunewin again.') $Url.Win32
 Add-Kb 'H0x87D30067' 'Downloaded content could not be unzipped' 'The .intunewin was downloaded but could not be extracted. The install command never ran.' @(
     'Rebuild the .intunewin with the current Win32 Content Prep Tool and upload it again.',
@@ -239,43 +250,43 @@ function Get-ErrorInfo {
 }
 
 # SIG # Begin signature block
-# MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB0lJjOhe+4JDea
-# Hmzoen0VCwjzRaezWuwk59vyDL7G3qCCBBAwggQMMIICdKADAgECAggIKauryask
-# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
-# JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
-# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
-# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
-# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
-# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
-# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
-# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
-# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
-# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
-# BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
-# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
-# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
-# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
-# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
-# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
-# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
-# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
-# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
-# BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
-# AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCDL3SO9iZAye44WvQ0u8mZSJRTFQespBLmuc7hIdCFypjANBgkqhkiG9w0BAQEF
-# AASCAYAi6VytYRvStz5FvJGVDEnyeguoRHc2QMr7ZkDlY/qOGF5gbAKiHOXVmRgY
-# 2nwIiWD87cVFDO2Ltk1jtVhunGwSB+5dmETRxLQ5C2LPPdLoTbDmJZrfNhtl7FJJ
-# fmXX2dtVGW11CVeE7u3/lbEzR6wywTlY+XWxs0ohMYdHcqbhnV4G+snf/KGJbYTw
-# q+KDJYuDv/hLp8HKeGZ/iLaRxKJZwR6iyn0dJNAdxwigo5YvRt4jfjjGv5bLLV5B
-# 2XJCaMgMLELtfEFTqDcGxvkYlvukUrnPzdTWs7k0vzQ+2ZRi5DnFlzRXTE4mxV7N
-# /7M39bYyDbS78wRVFjksKjprLIP36Abyepf6fPuCxu/s8hWRcwaP0pzEmV3uop0l
-# s4jOmDM2AqG91FKPOcqWovGpBXlNaxAQGCSHNdJfR+wJtOXYUELeHmaqiNNqjdyW
-# 7WBV+y8OWNiVrEtU/sZL3psl76Tg/QUIT0lFJs0BhxBE8JXxHV03c5lRbuDU9GR7
-# AOXB8Is=
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDdE6VIC6j57Sj6
+# /peKdN53epsBv4v7EH8W6BSvYBGRo6CCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
+# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
+# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
+# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
+# MSIEIEIUJkBtI9DKoAe+PphjtwUwFFZyPxzBFjy4qwCP3WelMA0GCSqGSIb3DQEB
+# AQUABIIBgGzvI8FYVGc6BTJ8y7ExCzyJzCHrB8xqijdMerPwzWPCYt9lP8yYcLJl
+# oteGCBhPXlkGl0J+2NwWN9llds3LqQkMXVgRGECIurpDDheBbIAcjg+3sLwHwEyy
+# mmTJARH4zgUZ+u8KYYYobtOi5JPSSJlW1S1lrsIpNt4TaPcx2rtzj9uqbVtDYTtE
+# 0Dd9EVAoVQ3i2sOK5fx/4gLBEwsVn2twwBMLATrSCGTJH2rL3mH0s2zuWMzeMrsl
+# uEUVQr2NvWUS26V+V7mfN8XLCyMNiM1KWpByKndpHmLxUDm/bezIgXr3u42nBSMX
+# He3zXLwWSqZUfP60sPYZsRNJYCtJFoKUPNTlrEuu6q3prOOw/PLFNnbCm28Ac89Q
+# UuTwm9qt5sgcZIRgF42ecJ25Ia4zz3rqXhd7MQntqQZF3wt0dPhnjLL0Sy5Fsx1k
+# AYS02UiBRucgijolniEdkwehP4PnOciwtndCQqhFDlNoCEO4vmDDPJ2rzU+JcGW5
+# MnyHpLI+/w==
 # SIG # End signature block

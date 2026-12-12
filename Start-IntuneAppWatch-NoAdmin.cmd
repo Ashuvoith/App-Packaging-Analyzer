@@ -1,10 +1,14 @@
 @echo off
-rem Starts Intune App Watch without administrator rights. No permission prompt.
+rem Opens the window of Intune App Watch without administrator rights. No permission prompt.
 rem Optional: Start-IntuneAppWatch-NoAdmin.cmd "7-Zip"
 rem First time on this computer: run Setup-IntuneAppWatch.cmd once.
-title Intune App Watch (no admin)
+title Jaishree - Intune App Watch
 rem A PowerShell 7 window passes on its own module path, which breaks Windows PowerShell. Empty = Windows default.
 set "PSModulePath="
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0Watch-IntuneApp.ps1" -OpenReport %*
-if errorlevel 1 echo   The tool did not start? Run Setup-IntuneAppWatch.cmd once.
-pause
+set "IAW_PS1=%~dp0Watch-IntuneApp.ps1"
+set "IAW_ARGS=%*"
+echo.
+echo   Opening Intune App Watch by Jaishree...
+rem The console of the tool stays hidden. This window waits a moment to see if the start works.
+powershell.exe -NoProfile -Command "$p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy RemoteSigned -File \"' + $env:IAW_PS1 + '\" -View Window ' + $env:IAW_ARGS); if ($p.WaitForExit(4000) -and $p.ExitCode) { exit 1 }"
+if errorlevel 1 echo   The tool did not start. Run Setup-IntuneAppWatch.cmd once, then try again. & pause

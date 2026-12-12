@@ -96,6 +96,62 @@ function Test-ArticleUrl {
     return ([Uri]::TryCreate($Url, 'Absolute', [ref]$u) -and $u.Scheme -eq 'https')
 }
 
+# Words that show an article is about installing apps on Windows, and topics that are something else.
+$script:OnTopicRx = '(?i)\b(intune|win32|msi|msiexec|windows installer|installer|installation|install|setup|package|packaging|deploy\w*|configuration manager|configmgr|sccm|mecm|psadt|psappdeploytoolkit|winget|microsoft store|company portal|detection rule|appx|msix|exit code|return code)\b'
+$script:OffTopicRx = '(?i)\b(exchange online|exchange server|sharepoint|teams meeting|azure ad connect|entra connect|sql server|xbox|outlook profile|office activation|windows update error|feature update|bitlocker|hyper-v|azure devops|power bi|dynamics 365|management point|distribution point|site server|(?:configmgr|sccm|configuration manager)(?: \d{4})? client|client push|upgrade guide|autopatch|autopilot pre-provisioning|wsus)\b'
+# A recommendation starts with what to do, or says that it fixes the problem. A sentence that only explains something is not one.
+$script:AdviceRx = '(?i)^(?:(?:to fix this|to resolve this|to solve this|then|first|next|finally|instead|alternatively|if so|in this case)[ ,]+)?(?:make sure|ensure|check|verify|install|update|upgrade|run|use|add|change|set|remove|delete|close|stop|restart|reboot|reinstall|repair|try|configure|increase|grant|allow|exclude|wait|create|open|copy|rename|uninstall|disable|enable|contact|deploy|assign|move)\b|^(?:fix|solution|resolution|workaround|cause and fix)\s*:|\b(?:to (?:fix|resolve|solve|work around) (?:this|the|it)|the (?:fix|solution|workaround) (?:is|was)|you (?:can|need to|should|must|have to) (?:install|run|add|remove|change|set|use|update|grant|close|restart|repair|check|create|exclude|allow|uninstall|delete|copy|rename|deploy|configure)|(?:fixed|resolved|solved) (?:it|this|the (?:issue|problem|error)))\b'
+$script:UnsafeAdviceRx = '(?i)\b(disable|turn off|switch off|uninstall|remove|bypass)\b.{0,40}\b(antivirus|defender|firewall|uac|user account control|applocker|app control|wdac|smartscreen|tamper protection|security)\b|set-executionpolicy\s+(unrestricted|bypass)'
+
+function Get-ArticleAdvice {
+    # The sentence of an article that recommends what to do, near the place that names the error. Nothing that weakens security.
+    param([string]$Text, [string]$Near = '')
+    if (-not $Text) { return '' }
+    # Headings and list numbers are not sentences.
+    $t = ((($Text -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join ' ') -replace '\s+', ' '; $t = $t.Trim(); $at = 0
+    if ($Near) { $i = $t.IndexOf($Near.Trim('.', ' ').Substring(0, [math]::Min(40, $Near.Trim('.', ' ').Length)), [StringComparison]::OrdinalIgnoreCase); if ($i -ge 0) { $at = $i } }
+    $part = $t.Substring($at, [math]::Min($t.Length - $at, 2500))
+    foreach ($s in [regex]::Split($part, '(?<=[.!?])\s+')) {
+        $s = $s.Trim(); if ($s.Length -lt 25 -or $s.Length -gt 320 -or $s -match '(:|\b\d{1,2}\.)$' -or $s -match '(?i)\bone of the following\b' -or $s.Contains('|')) { continue }
+        if ($s -match $script:AdviceRx -and $s -notmatch $script:UnsafeAdviceRx -and $s -notmatch '(?i)\b(subscribe|newsletter|cookie|comment|share this|read more|click here|sponsor|webinar)\b') { return $s }
+    }
+    return ''
+}
+
+function Test-ArticleFit {
+    # Does the article fit this case? The number alone is not enough: it must be about installing apps, and not about another product.
+    param([string]$Title, [string]$Text, [string]$Code, [string]$Installer = '', [bool]$InBody = $true)
+    $all = "$Title $Text"
+    if ($Title -match $script:OffTopicRx) { return [pscustomobject]@{ Fits = $false; Why = "It is about $($Matches[1]), not about installing an app." } }
+    if ($all -match $script:OffTopicRx -and $Title -notmatch $script:OnTopicRx) { return [pscustomobject]@{ Fits = $false; Why = "It is about $($Matches[1]), not about installing an app." } }
+    if ($all -notmatch $script:OnTopicRx) { return [pscustomobject]@{ Fits = $false; Why = $(if ($Code) { "It names $Code, but not in connection with installing an app." } else { 'It does not talk about installing an app.' }) } }
+    $about = $Matches[1]
+    if ($Installer -and $all -match [regex]::Escape(($Installer -split '[ /(]')[0])) { $about = $Installer }
+    if (-not $InBody -and $Code) { return [pscustomobject]@{ Fits = $true; Why = "The title names $Code. Only the title was read." } }
+    return [pscustomobject]@{ Fits = $true; Why = $(if ($Code) { "It names $Code in connection with $about." } else { "It describes the same error text in connection with $about." }) }
+}
+
+function Get-QueryWord {
+    # The words of a text query that must appear in an article.
+    param([string]$Text)
+    $stop = 'the', 'and', 'for', 'with', 'from', 'this', 'that', 'was', 'were', 'not', 'are', 'has', 'have', 'had', 'but', 'error', 'failed', 'install', 'installation', 'intune', 'app', 'win32', 'windows', 'could', 'cannot', 'when', 'while'
+    @(([regex]::Matches($Text.ToLowerInvariant(), '[a-z][a-z0-9\-]{2,}') | ForEach-Object { $_.Value }) | Where-Object { $stop -notcontains $_ } | Select-Object -Unique -First 8)
+}
+
+function Get-ErrorQuery {
+    # A search query without an error code: words of the first error line, the installer type and the product.
+    # Device, user and company names, paths, GUIDs and numbers are removed. The app name is only sent with -IncludeAppName.
+    param($Analysis)
+    $an = $Analysis; $first = $null
+    try { $first = @(Get-DecisiveLine $an 14) | Where-Object { $_.First } | Select-Object -First 1 } catch { $first = $null }
+    if (-not $first) { return '' }
+    $t = Protect-Text $first.Text (Get-RedactionList @(Get-Variable -Name RedactWord -ValueOnly -ErrorAction SilentlyContinue) $an.State.Name)
+    $t = $t -replace '[A-Za-z]:\\[^\s"'']*', ' ' -replace '\\\\\S+', ' ' -replace '<[A-Z]+>', ' ' -replace '\{?[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\}?', ' ' -replace '\[[^\]]*\]', ' ' -replace '\b\d[\d:.\-/]*\b', ' ' -replace '[^\w\s\-\.]', ' '
+    foreach ($w in (Get-NameToken $an.State.Name)) { if ($w.Length -ge 3) { $t = [regex]::Replace($t, "(?i)\b$([regex]::Escape($w))\b", ' ') } }
+    $words = @(($t -split '\s+') | Where-Object { $_.Length -ge 3 -and $_ -notmatch '^(Win32App|AppWorkload|IntuneManagementExtension|ActionProcessor|Process|App|Info|for|the|and|with|from|was|were|are|has|have|had|but|this|that|into|onto)$' } | Select-Object -First 9)
+    return ($words -join ' ').Trim()
+}
+
 function Get-CodeExcerpt {
     # Returns the sentence that contains the code, or null when the code is only an unrelated number (build, date, price).
     param([string]$Text, [string[]]$Tokens)
@@ -116,22 +172,33 @@ function Get-CodeExcerpt {
 
 function Find-Article {
     # $Infos: results of Get-ErrorInfo, most important first. $Topic: general words such as "detection rule".
-    param([object[]]$Infos, [string]$Topic = '', [string]$AppTerm = '', [int]$Max = 8)
+    # $Text: words of the error line, used when there is no error code. $Installer: the installer type, when a log proves it.
+    param([object[]]$Infos, [string]$Topic = '', [string]$AppTerm = '', [int]$Max = 8, [string]$Product = 'Intune Win32 app', [string]$Text = '', [string]$Installer = '')
     $infoList = @($Infos | Where-Object { $_ } | Select-Object -First 2)
-    $key = (($infoList | ForEach-Object { $_.Hex }) -join '|') + "|$Topic|$AppTerm"
+    $key = (($infoList | ForEach-Object { $_.Hex }) -join '|') + "|$Topic|$AppTerm|$Product|$Text|$Installer"
     if ($script:WebCache.ContainsKey($key)) { return $script:WebCache[$key] }
-    $jobs = New-Object System.Collections.Generic.List[object]
+    $jobs = [System.Collections.Generic.List[object]]::new()
     $add = { param($Name, $Tier, $Kind, $Url, $Body, $Info) $jobs.Add([pscustomobject]@{ Name = $Name; Tier = $Tier; Kind = $Kind; Url = $Url; Body = $Body; Info = $Info; Task = $null; Done = $false; Raw = $null }) }
     $learn = { param($q) @{ jsonrpc = '2.0'; id = 1; method = 'tools/call'; params = @{ name = 'microsoft_docs_search'; arguments = @{ query = ($q -replace '\s+', ' ').Trim() } } } | ConvertTo-Json -Depth 6 -Compress }
 
     $queries = New-Object System.Collections.Generic.List[string]
-    if (-not $infoList.Count -and $Topic) { & $add 'Microsoft Learn' 'Microsoft' 'mcp-topic' 'https://learn.microsoft.com/api/mcp' (& $learn "Intune Win32 app $Topic $AppTerm") $null; $queries.Add($Topic) }
+    if (-not $infoList.Count -and $Topic) { & $add 'Microsoft Learn' 'Microsoft' 'mcp-topic' 'https://learn.microsoft.com/api/mcp' (& $learn "$Product $Topic $AppTerm") $null; $queries.Add($Topic) }
+    $need = @(if (-not $infoList.Count -and $Text) { Get-QueryWord $Text })
+    if ($need.Count -ge 2) {
+        # No code: search with the words of the error line. Results must contain enough of these words.
+        $q = "$Installer $Text $AppTerm".Trim(); $queries.Insert(0, $q); $qe = [uri]::EscapeDataString($q)
+        & $add 'Microsoft Learn' 'Microsoft' 'mcp-text' 'https://learn.microsoft.com/api/mcp' (& $learn "$Product $q") $null
+        & $add 'Microsoft Q&A' 'Microsoft' 'learn-text' "https://learn.microsoft.com/api/search?search=$qe&locale=en-us&`$top=5&scope=Q%26A" $null $null
+        $qw = [uri]::EscapeDataString((($need | Select-Object -First 4) -join ' '))
+        foreach ($b in ($script:Blogs | Where-Object { -not $_.TitlesOnly } | Select-Object -First 5)) { & $add $b.Name $b.Tier 'wp-text' "$($b.Base)/wp-json/wp/v2/posts?search=$qw&per_page=4&_fields=title,link,date,content" $null $null }
+        if ($Installer -like 'PSAppDeploy*') { & $add 'PSADT forum' 'Community' 'discourse-text' "https://discourse.psappdeploytoolkit.com/search.json?q=$qw" $null $null }
+    }
     foreach ($i in $infoList) {
         $queries.Add("$($i.Phrase) $Topic".Trim())
         if ($null -ne $i.Win32 -and $i.Win32 -ge 60000) { & $add 'PSADT forum' 'Community' 'discourse' "https://discourse.psappdeploytoolkit.com/search.json?q=$($i.Search)" $null $i }
         else {
-            & $add 'Microsoft Learn' 'Microsoft' 'mcp' 'https://learn.microsoft.com/api/mcp' (& $learn "Intune Win32 app installation error $($i.Phrase) $(@($i.Tokens) -join ' ') $Topic $AppTerm") $i
-            $qa = [uri]::EscapeDataString($(if ($i.Phrase -match '^0x') { $i.Phrase } else { "intune win32 app $($i.Phrase)" }))
+            & $add 'Microsoft Learn' 'Microsoft' 'mcp' 'https://learn.microsoft.com/api/mcp' (& $learn "$Product installation error $($i.Phrase) $(@($i.Tokens) -join ' ') $Topic $AppTerm") $i
+            $qa = [uri]::EscapeDataString($(if ($i.Phrase -match '^0x') { $i.Phrase } else { "$Product $($i.Phrase)" }))
             & $add 'Microsoft Q&A' 'Microsoft' 'learn' "https://learn.microsoft.com/api/search?search=$qa&locale=en-us&`$top=5&scope=Q%26A" $null $i
         }
         $qb = [uri]::EscapeDataString($i.Search)
@@ -142,7 +209,7 @@ function Find-Article {
     }
     Invoke-Request $jobs.ToArray()
 
-    $hits = New-Object System.Collections.Generic.List[object]; $answered = 0; $failed = New-Object System.Collections.Generic.List[string]
+    $hits = [System.Collections.Generic.List[object]]::new(); $answered = 0; $failed = New-Object System.Collections.Generic.List[string]
     foreach ($j in $jobs) {
         $raw = $j.Raw
         if (-not $raw) { if (-not $failed.Contains($j.Name)) { $failed.Add($j.Name) }; continue }
@@ -151,14 +218,16 @@ function Find-Article {
         try {
             switch -Wildcard ($j.Kind) {
                 'mcp*' {
+                    # Microsoft Learn MCP: one JSON-RPC answer, plain or as an event stream.
                     $line = ($raw -split "`n" | Where-Object { $_ -like 'data:*' } | Select-Object -First 1); $json = if ($line) { $line.Substring(5) } else { $raw }
                     $inner = (ConvertFrom-Json -InputObject $json).result.content[0].text
                     $items = @((ConvertFrom-Json -InputObject $inner).results | ForEach-Object { [pscustomobject]@{ Title = $_.title; Url = $_.contentUrl; Text = $_.content; Date = $null } })
                 }
-                'learn' { $items = @((ConvertFrom-Json -InputObject $raw).results | ForEach-Object { [pscustomobject]@{ Title = ("$($_.title)" -replace ' - Microsoft Q&A$', ''); Url = $_.url; Text = "$($_.title). $(ConvertTo-PlainText "$($_.description)")"; Date = $_.lastUpdatedDate } }) }
+                'learn*' { $items = @((ConvertFrom-Json -InputObject $raw).results | ForEach-Object { [pscustomobject]@{ Title = ("$($_.title)" -replace ' - Microsoft Q&A$', ''); Url = $_.url; Text = "$($_.title). $(ConvertTo-PlainText "$($_.description)")"; Date = $_.lastUpdatedDate } }) }
+                'wp-text' { $base = $j.Url -replace '/wp-json/.*$', ''; $items = @(ConvertFrom-JsonList $raw | ForEach-Object { ConvertFrom-Post $_ $base }) }
                 'wp' { $base = $j.Url -replace '/wp-json/.*$', ''; $items = @(ConvertFrom-JsonList $raw | ForEach-Object { ConvertFrom-Post $_ $base }) }
                 'wpsearch' { $items = @(ConvertFrom-JsonList $raw | ForEach-Object { $tt = (ConvertTo-PlainText $_.title).Trim(); [pscustomobject]@{ Title = $tt; Url = $_.url; Text = $tt; Date = $null } }) }
-                'discourse' {
+                'discourse*' {
                     $d = ConvertFrom-Json -InputObject $raw
                     $items = @($d.topics | Select-Object -First 5 | ForEach-Object { $tp = $_; $blurb = ($d.posts | Where-Object { $_.topic_id -eq $tp.id } | Select-Object -First 1).blurb; [pscustomobject]@{ Title = $tp.title; Url = "https://discourse.psappdeploytoolkit.com/t/$($tp.slug)/$($tp.id)"; Text = "$($tp.title). $blurb"; Date = $tp.created_at } })
                 }
@@ -167,8 +236,16 @@ function Find-Article {
         foreach ($it in $items) {
             if (-not (Test-ArticleUrl "$($it.Url)")) { continue }
             if ("$($it.Title)" -match '(?i)\b(android|ios|ipados|macos|linux|ubuntu|wsl)\b') { continue }
-            $ex = $null; $score = 0; $tok = @(); if ($j.Info) { $tok = @($j.Info.Tokens); if ("$($it.Title) $($it.Text)" -notmatch $j.Info.Need) { continue } }
+            $ex = $null; $score = 0; $tok = @(); $inBody = $true; if ($j.Info) { $tok = @($j.Info.Tokens); if ("$($it.Title) $($it.Text)" -notmatch $j.Info.Need) { continue } }
             if ($j.Kind -eq 'mcp-topic') { $ex = (($it.Text -replace '\s+', ' ').Trim()); $ex = $ex.Substring(0, [math]::Min(300, $ex.Length)) + '...'; $score = 10 }
+            elseif ($j.Kind -like '*-text') {
+                # Text search: at least two words of the error line (or half of them) must be in the article.
+                $low = "$($it.Title) $($it.Text)".ToLowerInvariant(); $have = @($need | Where-Object { $low.Contains($_) })
+                if ($have.Count -lt [math]::Max(2, [math]::Ceiling($need.Count / 2))) { continue }
+                $plain = ("$($it.Text)" -replace '\s+', ' ').Trim(); $best = ''; $bn = 0
+                foreach ($s in [regex]::Split($plain, '(?<=[.!?])\s+')) { $n = @($have | Where-Object { $s.ToLowerInvariant().Contains($_) }).Count; if ($n -gt $bn -and $s.Length -le 400) { $bn = $n; $best = $s } }
+                $ex = if ($best) { $best } else { $plain.Substring(0, [math]::Min(300, $plain.Length)) + '...' }; $score = 8 + 3 * $have.Count
+            }
             else {
                 # A sentence from the article says more than the title again.
                 $body = "$($it.Text)"; if ($it.Title -and $body.StartsWith("$($it.Title)")) { $body = $body.Substring("$($it.Title)".Length) }
@@ -181,10 +258,15 @@ function Find-Article {
             $score += switch ($j.Tier) { 'Microsoft' { 12 } 'MVP blog' { 8 } default { 4 } }
             if ($infoList.Count -gt 1 -and $j.Info -eq $infoList[0]) { $score += 5 }
             $when = [datetime]::MinValue; $dateText = ''; if ($it.Date -and [datetime]::TryParse("$($it.Date)", [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$when)) { $dateText = $when.ToString('yyyy-MM-dd'); if ($when -gt (Get-Date).AddYears(-3)) { $score += 4 } }
-            $hits.Add([pscustomobject]@{ Title = "$($it.Title)"; Url = "$($it.Url)"; Source = $j.Name; Tier = $j.Tier; Excerpt = $ex; Date = $dateText; Score = $score })
+            $codeText = if ($j.Info) { $j.Info.Display } else { '' }
+            $fit = Test-ArticleFit "$($it.Title)" "$($it.Text)" $codeText $Installer ($inBody -or $j.Kind -like 'mcp*' -or $j.Kind -like '*-text')
+            if ($j.Kind -eq 'mcp-topic') { $fit = [pscustomobject]@{ Fits = ("$($it.Title) $($it.Text)" -match $script:OnTopicRx); Why = "General Microsoft article about '$Topic'. It names no error code." } }
+            if (-not $fit.Fits) { $score -= 25 }
+            $hits.Add([pscustomobject]@{ Title = "$($it.Title)"; Url = "$($it.Url)"; Source = $j.Name; Tier = $j.Tier; Excerpt = $ex; Date = $dateText; Score = $score
+                    Opened = ($j.Kind -ne 'wpsearch'); Fits = [bool]$fit.Fits; FitWhy = $fit.Why; Advice = $(if ($fit.Fits -and $j.Kind -ne 'wpsearch') { Get-ArticleAdvice "$($it.Text)" "$ex" } else { '' }) })
         }
     }
-    $seen = @{}; $per = @{}; $best = New-Object System.Collections.Generic.List[object]
+    $seen = @{}; $per = @{}; $best = [System.Collections.Generic.List[object]]::new()
     foreach ($h in ($hits | Sort-Object Score -Descending)) {
         $u = ($h.Url -replace '#.*$', '' -replace '[?&]wt\.mc_id=[^&]*', '').TrimEnd('/').ToLowerInvariant(); $t = ($h.Title -replace '\W', '').ToLowerInvariant()
         if ($seen[$u] -or $seen[$t] -or [int]$per[$h.Source] -ge 3) { continue }
@@ -197,43 +279,43 @@ function Find-Article {
 }
 
 # SIG # Begin signature block
-# MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDs1lWw3uW5CWKE
-# Z9S1kygE0SbxtpN/dcR5xs1q4TNUF6CCBBAwggQMMIICdKADAgECAggIKauryask
-# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
-# JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
-# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
-# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
-# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
-# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
-# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
-# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
-# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
-# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
-# BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
-# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
-# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
-# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
-# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
-# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
-# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
-# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
-# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
-# BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
-# AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCCJZtWDAtSYFxw83yBBT2xrBE+7/7cjhwGddIdbvRo7QTANBgkqhkiG9w0BAQEF
-# AASCAYAOkvU6dpfL031VE5AtYsQ3+YwnbJbEvh3VmHqQl8LNLr+RQSEgm5lOGlmg
-# 2kGmxYmKpRBrWRvUN9QTujSs7I1mFVCjUWUAgC8iY1iP+JLQd8hn1kyzTOBllWbB
-# lEZAWQtCpsK7qvyMMoKxzX1K1r+3+HzOMsMlIFkdKt6NoKSSBxwyB329a19hG9ug
-# UOs3JZWWtdKOzOb0nfZIvyixKNealr5TKYpLftXNEyYUWavkxOBFGp5t8yZGPGkS
-# STZMilniYahVIMwfrfqagrRLU/RajBY4ZwTn6M2GqOTNrsvXg4pk6UDT7bQnaKqT
-# PxBiglpC/jArhyOBgQwFEi0YSoeC6/2bOOjNClX8jLwl4g4fQgDebzUpKGDbzZeq
-# hEd96Npi5lNBApKOTSjG3g8Wrw1Eo0lsZl5eymU9n2hR3fX18bcT7blIIS/+ztDw
-# LUo46wOHfEmYbSpu7LKZldPxuIMb4uclK/tLlCs8bQNTbdNXqwYCC0XVQ4Zql0bJ
-# iua5L30=
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB3hqjFujH8GDlO
+# OQ0fhCqNiDNTq3zyfXceLbs8Qm9GXqCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
+# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
+# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
+# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
+# MSIEIBkiAh2itOXAXaggDuyF0NjHQ851Z0RwecEyJXj/d6g3MA0GCSqGSIb3DQEB
+# AQUABIIBgIp3gLHR987OuKJJ4VAjMmt2H8z25QWMAzMMGSvyOE1U2MpuiQkkyRz5
+# dInxybqb4AQnbgxi8BhcZz+dQDniGBz+DSLSsaukSjz8TAFl1rLpdO9l8e2w8DNe
+# wvZ72ncRFA0I6WRBofDhE3VXt2xfXsU0ekPza8EQw2/9qw16ECr3TPJ3dzgQ+FxC
+# lJCp4SDknhYKqzpHs2T4xWZLJFpRnG28odhhfQ4LPElAER+uiSxFopSJl7Gv2BXf
+# gNo2P4rIhGkyF20fb0lrKram35no6rz9MpVgic5lh1Prk3SwvwmnP7s80aFpDNHj
+# 8Cbt9Dx2hBRkfMcm2dlCzQf00+0fZjm7+HnN9Zmj4eXOyeJ2z+NHtzWShiCeL8xe
+# XX7KBcjk3ykD1mOMnLEItDIjITMq/J4xkOZae9fOLiExvR6dgndfJ4QGBKpbqOG1
+# FQwNvKBE2/VQflR2i7GMjOB4yML3B2FqYmepMTTmrMrPMIjLOClo/2bG4wB9tFoI
+# HOL2+23MLw==
 # SIG # End signature block

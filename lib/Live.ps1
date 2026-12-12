@@ -55,7 +55,7 @@ function Get-DownloadProgress {
 function New-LiveList {
     param($Session, [int]$Days = 7)
     $live = [pscustomobject]@{ Session = $Session; Rows = @{}; Next = 1; Days = $Days; EventFrom = (Get-Date).AddDays(-$Days); SeenEvents = @{}; Installed = $null; LobName = @{}; SlowCheck = [datetime]::MinValue; Typed = ''; Note = ''; Admin = (Test-Admin); Tick = 0
-        Feed = (New-Object System.Collections.Generic.List[object]); FeedPos = @{}; FeedCheckin = $null }
+        Feed = ([System.Collections.Generic.List[object]]::new()); FeedPos = @{}; FeedCheckin = $null }
     [void](Update-LiveList $live -First)
     return $live
 }
@@ -90,7 +90,7 @@ function Set-LiveRow {
     # Creates or updates a row. The number of a row never changes, so the user cannot pick the wrong app while the list moves.
     param($Live, [string]$Key, [string]$Kind, [string]$Name, $Time, [string]$Status, [string]$Text, [string]$Seen)
     $row = $Live.Rows[$Key]
-    if (-not $row) { $row = [pscustomobject]@{ Number = $Live.Next++; Key = $Key; Kind = $Kind; Name = $Name; Time = $Time; Status = ''; Text = ''; Seen = @(); Events = (New-Object System.Collections.Generic.List[object]) }; $Live.Rows[$Key] = $row }
+    if (-not $row) { $row = [pscustomobject]@{ Number = $Live.Next++; Key = $Key; Kind = $Kind; Name = $Name; Time = $Time; Status = ''; Text = ''; Seen = @(); Events = ([System.Collections.Generic.List[object]]::new()) }; $Live.Rows[$Key] = $row }
     if ($Name) { $row.Name = $Name }
     if ($Time) { $row.Time = $Time }
     if ($Seen -and $row.Seen -notcontains $Seen) { $row.Seen += $Seen }
@@ -194,7 +194,7 @@ function Update-LiveList {
     # One round: read everything that is new. Returns the keys of the rows whose status changed.
     param($Live, [switch]$First)
     $s = $Live.Session; $changed = @(); $todo = @{}; $other = 0
-    if ($First) { foreach ($id in @($s.Active.Keys)) { $t = (Get-AppState $s $id).Active; if (-not $s.Live -or $t -ge (Get-Date).AddDays(-$Live.Days)) { $todo[$id] = $true } } }
+    if ($First) { foreach ($id in @($s.Active.Keys)) { $t = (Get-AppState $s $id).Active; if ($t -and (-not $s.Live -or $t -ge (Get-Date).AddDays(-$Live.Days))) { $todo[$id] = $true } } }
     else {
         foreach ($id in @(Update-Session $s)) { if ($s.Active[$id] -or $Live.Rows[$id]) { $todo[$id] = $true } elseif ([int]$s.Policies[$id].Intent -ne 0) { $other++ } }
         foreach ($id in $s.NewApps.ToArray()) { if ([int]$s.Policies[$id].Intent -ne 0) { $todo[$id] = $true } }
@@ -226,11 +226,14 @@ function Update-LiveList {
         }
         $status = if (-not $st.Active -and $v.Status -eq 'WAITING') { 'NEW' } else { $v.Status }
         $time = if ($st.Active) { $st.Active } elseif ($Live.Rows[$id]) { $null } else { $now }
-        if (Set-LiveRow $Live $id 'Win32' $st.Name $time $status $text 'Log') { $changed += $id }
+        if (Set-LiveRow $Live $id 'Win32' $st.Name $time $status $text $(if ($st.Policy.Source) { 'SCCM' } else { 'Log' })) { $changed += $id }
         if ($s.Live -and $Live.Admin) { Update-ImeRegistry $Live $id }
     }
     if ($s.Live -and ($First -or $ids.Count -or (Get-Date) -ge $Live.SlowCheck)) {
         $Live.SlowCheck = (Get-Date).AddSeconds(15)
+        # The full name of one app of Configuration Manager per round, so the start stays fast.
+        $cm = if (-not $First) { $Live.Rows.Values | Where-Object { $st = $s.States[$_.Key]; $st -and $st.Policy.Source -and -not $st.Policy.Named } | Select-Object -First 1 }
+        if ($cm) { Set-CmName $s $s.States[$cm.Key]; $cm.Name = $s.States[$cm.Key].Name }
         $msi = @(Update-LiveEvent $Live) + @(Update-LiveRegistry $Live); $changed += $msi
         if (-not $First) { foreach ($k in ($msi | Select-Object -Unique)) { $r = $Live.Rows[$k]; Add-Feed $Live $now "$($r.Name): $($r.Text)" $script:StatusColor[$r.Status] } }
     }
@@ -246,13 +249,13 @@ function Get-LiveHead {
     param($Live, [int]$Width = 120)
     $w = [math]::Max(70, [math]::Min(170, $Width - 1)); $s = $Live.Session
     $right = "$('|/-\'[$Live.Tick % 4])  $((Get-Date).ToString('HH:mm:ss'))"
-    return , @(@{ T = '  Intune App Watch  '; C = 'White' }, @{ T = (Limit-Text $(if ($s.Live) { 'WATCHING all apps' } else { 'WATCHING copied logs' }) ($w - 22 - $right.Length)); C = 'Green' }, @{ T = $right; C = 'Green' })
+    return , @(@{ T = '  Intune App Watch'; C = 'White' }, @{ T = " by $script:Author  "; C = 'Magenta' }, @{ T = (Limit-Text $(if ($s.Live) { 'WATCHING all apps' } else { 'WATCHING copied logs' }) ($w - 25 - $script:Author.Length - $right.Length)); C = 'Green' }, @{ T = $right; C = 'Green' })
 }
 
 function Get-LiveScreen {
     # Builds the screen as lines of colored parts. Keeps to the given size, so nothing wraps or scrolls.
     param($Live, [int]$Width = 120, [int]$Height = 30)
-    $s = $Live.Session; $w = [math]::Max(70, [math]::Min(170, $Width - 1)); $lines = New-Object System.Collections.Generic.List[object]
+    $s = $Live.Session; $w = [math]::Max(70, [math]::Min(170, $Width - 1)); $lines = [System.Collections.Generic.List[object]]::new()
     $add = { param([object[]]$parts) $lines.Add($parts) }
     & $add (Get-LiveHead $Live $Width)
     & $add @(@{ T = '  ' + ('-' * ($w - 4)); C = 'DarkGray' })
@@ -284,7 +287,7 @@ function Get-LiveScreen {
         for ($i = [math]::Max(1, $last.Count); $i -lt $feedMax; $i++) { & $add @() }
     }
     & $add @()
-    $count = @($s.Policies.Values | Where-Object { [int]$_.Intent -ne 0 }).Count
+    $count = @($s.Policies.Values | Where-Object { [int]$_.Intent -ne 0 -and -not $_.Source }).Count
     & $add @(@{ T = (Limit-Text "  $count apps assigned. $(if ($s.LastCheckin) { "Last app check-in of Intune: $($s.LastCheckin.ToString('MM-dd HH:mm'))." }) The list shows the last $($Live.Days) days." ($w - 1)); C = 'DarkGray' })
     if ($Live.Note) { & $add @(@{ T = (Limit-Text "  $($Live.Note)" ($w - 1)); C = 'Yellow' }) }
     & $add @(@{ T = '  Keeps watching by itself. You do not need to type anything.'; C = 'Green' })
@@ -388,55 +391,55 @@ function Start-LiveList {
     }
     $view = [pscustomobject]@{ Width = 0; Height = 0; Top = 0; Lines = 0 }; $Live.Typed = ''
     while ($true) {
-        Show-LiveScreen $Live $view
+        Set-WindowTitle; Show-LiveScreen $Live $view
         $in = Read-LiveInput $Live $view $Seconds
         if ($in) {
             $r = Resolve-LiveCommand $Live $in.Text
             if ($r.Kind -ne 'Stay') { $Live.Note = ''; [Console]::CursorVisible = $true; Write-Host ''; return $r }
             $Live.Note = $r.Note
         }
-        else { [void](Update-LiveList $Live); Update-Recorder $Live }
+        else { [void](Update-LiveList $Live); Update-Recorder $Live; Send-Notice $Live }
     }
 }
 
 # SIG # Begin signature block
-# MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBjDZvg7k/dJCis
-# ryeqv9acjxr4zOvdRgQXXVFq0vrWWKCCBBAwggQMMIICdKADAgECAggIKauryask
-# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
-# JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
-# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
-# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
-# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
-# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
-# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
-# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
-# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
-# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
-# BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
-# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
-# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
-# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
-# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
-# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
-# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
-# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
-# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
-# BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
-# AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCDKIQqJhNRnzrgZmWLBC/1JwY2MReTZPDErZ6azsueCJjANBgkqhkiG9w0BAQEF
-# AASCAYBdXbgbetKfyQt+aTmAMeLloy2WHA/gvARdSMlJxLEzwA+6zpcqUeqqQgjC
-# FaNQ8+7KDC50t21bYD8SY380MXP8PmFXG0Z1MNLC2us/QNf4CpogTPS6JL0V+xwV
-# sRxjOTyaxARk8qqOQMTXl1FKRXnJ7qppWMSVGCd0CS4Gmm52xf7dA333Hb39QiD2
-# aUXLuHsz4W5NavM9VczbQzCLV6L7UzKsx2H9oLkFZ98n4nN0zmRGjoO8gPAFSjAy
-# xuLIVAGA73r9IAN+yiBkZCsd1E6xz275lxYQgPb2uH8F3DJf6nXll+AOJQDmPhlU
-# pUqlp3zO+oB5AevHJ9bua3BAhRBWOszNab49vDZgTBEZBaCFylxCryJ9ebvB4Nxm
-# yVYilnarlWY8dPQfPgwRMx6X6sD9wbgiywx0z1jPWwpdQ/D1kVZic+mBNS9JjLPN
-# Vnfjbu04Dutf9hSmPEnAPc5nokUx7uWieFWqAx/iaWfa4ErSqgrBmZqjT7mLvuGG
-# E7QJc1U=
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDb9eFXc90UV41p
+# iS0VkcgOmhaGAC7unSE2dn5eLzx8WqCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
+# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
+# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
+# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
+# MSIEILcoJGlJj2EBuTT9sTvDum0SZ4/h+5e+CLJpxiOk5FRRMA0GCSqGSIb3DQEB
+# AQUABIIBgAvxnM8OYWkcfLRgqQL1AdKctB0dT4sRGltxqi0D2702EYCZxgXDd7rf
+# Fdehiw9ZAiAywLOHtqjYS0FvFBM7ppAZXu3KgDuzzsjs0+1hZu+KeW1ngPALX4TP
+# HenOKovGUchwtpm1HdqJYtT9lACuN8T/bqqgS8U3N9yFXbAXk5zLguPSyrveJTZ6
+# 7EZl1jK7TkZQKQNWnsSxQ82jm2oEgxKq6Vltdws1eKx0MjFgPqCwm8vyAWLpkIlR
+# ucxppdJMfs1Xlgvpr+2LzUi2+W3rCkn6Ooq38neQvSSQ3O9g7AMcUR2P4ec+R1Ee
+# pGAdrJVpEqM7IF1dChdyH3IVNh5ncFGKmJKMoRbIvGGiN/pc5ioqGmy0RsStb1s2
+# Qod2MUcbT+3egBepfIPwbnrWKeygsrjv4xHhfpgf90AaqRupiRcSjg3XfD3EdL42
+# yySukIMMELV7/coEddyYfDtwdsSjswWKFY2UUJA/0e8f4m+cwfZzN6FysEzfOjSi
+# yMyURp4SnQ==
 # SIG # End signature block

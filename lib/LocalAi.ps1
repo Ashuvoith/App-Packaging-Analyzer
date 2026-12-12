@@ -144,7 +144,7 @@ function Install-Foundry {
 
 function Connect-LocalAi {
     # Installs the local AI, downloads a model and tests it. Returns true when the model answers.
-    Write-Host ''; Write-Host '  SET UP THE LOCAL AI' -ForegroundColor Cyan
+    Write-Host ''; Write-ToolName; Write-Host '  SET UP THE LOCAL AI' -ForegroundColor Cyan
     Write-Wrapped 'Microsoft Foundry Local (preview) runs an AI model on this computer. It is free, needs no sign-in, and your logs stay on this computer. The internet is needed only for the download.'
     $hw = Get-Hardware
     if ($hw.Memory) { Write-Host "  This computer: $($hw.Memory) GB memory, $($hw.Free) GB free on $($hw.Drive)" -ForegroundColor DarkGray }
@@ -179,7 +179,7 @@ function Show-AiMenu {
     # Opened with C in the list. Local AI and Copilot, both optional.
     param([string]$CopilotPath)
     $s = Get-LocalAiState; $on = (Get-CopilotSetting).On
-    Write-Host ''; Write-Host '  AI HELP' -ForegroundColor Cyan
+    Write-Host ''; Write-ToolName; Write-Host '  AI HELP' -ForegroundColor Cyan
     Write-Wrapped 'Asked when no article explains an error, and when you press C in the analysis of an app. Both are optional.'
     Write-Host "  1 = Local AI: $($s.Text). Free, no sign-in, your logs stay on this computer."
     Write-Host "  2 = Copilot: $(if ($on) { 'signed in. It is asked before the local AI.' } else { 'not signed in. Needs a GitHub Copilot license from your company.' })"
@@ -187,43 +187,43 @@ function Show-AiMenu {
 }
 
 # SIG # Begin signature block
-# MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDFRGKqobZPZEsS
-# HGRniCHHATMGBvp8qOnnvIPKjhDZNqCCBBAwggQMMIICdKADAgECAggIKauryask
-# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
-# JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
-# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
-# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
-# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
-# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
-# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
-# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
-# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
-# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
-# BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
-# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
-# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
-# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
-# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
-# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
-# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
-# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
-# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
-# BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
-# AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCBLlqz23ToujHELvkTJ07Ld36anAcKdSo4G+JecAljWuzANBgkqhkiG9w0BAQEF
-# AASCAYBPnYjaLB7GxpoTtzj1I59WH3Qk6Lt0iMU/Tcfd0laqXptnTDgqxAw9C9Mu
-# A/tji7U/7HBxMBYIDH6rBXt/DW10oLDwFeh5MXP/Bng/Ydhntoqs5cwlx2hA/iQr
-# FyLlkPgz2TfGp44c78Lq4TQ/5qA1kiJXYc0RxTqI5e3qsGHbOq+9Uq38qJk5KWXZ
-# 4vVKRDBhL/b9RT8VgG1AkNdu490s/Ijc7Ro1FPNILAcq2OSGwxpQu3xhaHEd9a+b
-# IdJR2htYxbf7Zn9+u5uLdYku78ozLpRxrt7nGXVoremWaSgzXSzt6Hv/iUUWvc03
-# 7XBsQHo4QI4MEQVyheUsOuZHv214pZNKHve0OtLwirDkaaKRo6/OEnBTRZDz72/l
-# 9OcH+KfJ5DBcA7mdeufb4NaqHeV6x8cYA5pkPbo1Y9ypVSw4oAS3vi1Agl+Dj1/I
-# /Lj5kqPghn7ZKpn+oVL5r2K5bNUSHuoF5i4NItveHFcFNSU7tkS3wB/p1nMJXoHJ
-# c+AoHmo=
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB6MVTrNxHCFXx4
+# mLVV/gURsN2YKwE+kXnrO92HWVLu+KCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
+# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
+# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
+# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
+# MSIEIAMQn9MBuy6QmNv3di7lHu/xVos1os6ig8+3Fop+sUZxMA0GCSqGSIb3DQEB
+# AQUABIIBgCnzLIrlP4JOml8EZuGEpvgPIpgEjQccv6g4Nu9siTC/5x+GvQAaHN5e
+# dI87vZmdDTi8rL6SH43o8MXU/318PXUan7pb+HE4HXtJwTCAkK9XcskCTR1u8jMZ
+# yaSqBSt30bqMq7nBKEP6+n+yDqvHGdepUIfea63E7UDhcTrbUvbaz+Scp6PzhNlJ
+# iBcmtCkqVaG0eWnonDVPLS3qkhjkKV+IC94yc3Hs+ZIeEzOSzxOkMXX+TM31yzJr
+# 4eiNHlJNi02y9tbXI17RJy+DTG+kUCf+y1VlKxkF2bpsu8Djv9hGY3Tbtv59mkdQ
+# 4qxn9swuWRipxRHuANm7zsBhl8Rvp5QrHn1DQSDKHUB3Ea0JQmfiH7Jk4LVIXaqd
+# 8ScrW+zDP5Hv+avTpcQJJKtftQQzDUP5CWNttTxVczfpmSe2ifGx4TVABlfKnboo
+# GHWu6Q4yMEgrCxSSnra0rN/kav8ZdkA4NgF0Qd/n4wnvAOEmT3miejf8nUSD+tZ5
+# D8Woaq2wyw==
 # SIG # End signature block

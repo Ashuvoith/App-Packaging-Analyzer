@@ -236,7 +236,7 @@ function Get-Installation {
                 $end = $a.End; if (-not $end -and $run) { $end = $run.ExitTime }; if (-not $end -and $n -lt $st.Attempts.Count) { $end = $st.Attempts[$n].Start }
                 $ex = ConvertFrom-JsonList "$($st.Policy.InstallEx)" | Select-Object -First 1
                 [pscustomobject]@{ Id = $st.Id.ToLowerInvariant(); Name = $st.Name; Kind = 'Win32'; Action = $(if ($st.Intent -eq 4) { 'Uninstall' } else { 'Install' }); Start = $a.Start; End = $end; From = $a.Start.AddSeconds(-2); To = $null
-                    ExitCode = $(if ($run -and $null -ne $run.ExitCode) { "$($run.ExitCode)" } else { '' }); Context = $(if ($ex -and [int]$ex.RunAs -eq 0) { 'User' } else { 'System' }); Limit = $a.TimeoutMinutes }
+                    ExitCode = $(if ($run -and $null -ne $run.ExitCode) { "$($run.ExitCode)" } else { '' }); Context = $(if ($ex -and [int]$ex.RunAs -eq 0) { 'User' } else { 'System' }); Limit = $a.TimeoutMinutes; Repair = $a.Action -eq 'Repair' }
             }
         }
         foreach ($row in $Live.Rows.Values) {
@@ -315,7 +315,7 @@ function New-ChangeRecord {
     $programs = @(Get-ProgramDetail $items)
     $action = $What.Action
     if (-not $action) { $gone = @($items | Where-Object { $_.Group -eq 'System' -and $_.Kind -eq 'Installed program' -and $_.State -eq 'Removed' }); $action = if ($gone.Count -and -not $programs.Count) { 'Uninstall' } else { 'Install' } }
-    return [pscustomobject]@{ Id = $What.Id; Name = $What.Name; Kind = $What.Kind; Action = $action; Start = $What.Start; End = $What.End; From = $What.From; To = $What.To; ExitCode = "$($What.ExitCode)"; Context = $What.Context; Limit = $What.Limit
+    return [pscustomobject]@{ Id = $What.Id; Name = $What.Name; Kind = $What.Kind; Action = $action; Start = $What.Start; End = $What.End; From = $What.From; To = $What.To; ExitCode = "$($What.ExitCode)"; Context = $What.Context; Limit = $What.Limit; Repair = [bool]$What.Repair
         Live = $Files.Live; Complete = $Files.Complete; Before = [bool]$regBefore; Admin = (Test-Admin); Programs = $programs; Items = $items; File = '' }
 }
 
@@ -383,7 +383,7 @@ function Search-ChangeRecord {
 function Invoke-OwnSetup {
     # Notes the changes of a setup that the user starts by hand, without Intune. Install and uninstall.
     param([string]$Folder)
-    Write-Host ''; Write-Host '  TRACK A SETUP THAT YOU START YOURSELF' -ForegroundColor Cyan
+    Write-Host ''; Write-ToolName; Write-Host '  TRACK A SETUP THAT YOU START YOURSELF' -ForegroundColor Cyan
     Write-Wrapped 'Use this to test a setup before you build the Intune package. Track the uninstallation with the same name, then you also see what it leaves behind.' '  ' '' 'Gray'
     $name = "$(Read-Host '  Name of the app (Enter = cancel)')".Trim(); if (-not $name) { return }
     Write-Host '  Getting ready, about 10 seconds. Do not start the setup yet...' -ForegroundColor DarkGray
@@ -419,43 +419,43 @@ function Get-NameId {
 }
 
 # SIG # Begin signature block
-# MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDUjzDmSo9ogG7B
-# fXXN6EXelv7JaGpm8/5jRHOV34TenqCCBBAwggQMMIICdKADAgECAggIKauryask
-# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
-# JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
-# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
-# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
-# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
-# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
-# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
-# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
-# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
-# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
-# BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
-# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
-# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
-# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
-# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
-# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
-# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
-# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
-# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
-# BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
-# AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCDnZCDoJZ3Odq6758ceDAJ7+afOeBewR+ouY3TP1AH3jDANBgkqhkiG9w0BAQEF
-# AASCAYCSevz9QZvUxMdGQuV03HPBZQz9a3zsT1CR1Drdr7+k99VZwdyXDrrzzijm
-# t388SDCzAMjXPx+ahfxLbdCcSk1oGU+jYenn07OWijDAtR/0/27IAXGix/ZMoh5w
-# DTA55wKG/Hc83MDyAZo87p1StTqT5IVgxF9tEFfTLpt9NN+Qym3FJujYSY8+h1f9
-# 681SmFLePZBRC4NTC0INWPuXAYf6jhQrxdIMLuye1UTV+TQ8eX+0F7NMuVKo+sxy
-# uLtOpFunZ+7eJUi93ILH/fTt/qxUOUKRcdaUqGE0qq89v0IW2EpsFcpNvz3WGbXN
-# Lyk24FuAB3WXMmFhgQB1lxL2T0Wr1QVuxcaTHWtpWWRnmdanRP8wXCDPeCej6CVB
-# nUCbn4CmRiN/jb4h50rQBVXeKAl+hC+5x6nIKFCGdWj0q+jPV/rWSNOq+g6UyoWF
-# uXs85LRQk1B3Jq4OT+OzUAyxZti4ykEb4+lQ0yvoGkyMrL9pGzg3b4ZjkwVeKYHA
-# t0THY+4=
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDljVOafPOA7STJ
+# FfnuL4JP6dhYU4v3zhwriHve6F4OSqCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
+# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
+# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
+# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
+# MSIEIEUBmTW2QO2tUsLyl8PIb2SGH7XhyP3zEVCYtNMx87p9MA0GCSqGSIb3DQEB
+# AQUABIIBgCZIxS5sEId5VsXpytNxbl/P3zkwPilE56c5jbAtZWH/V/lslt8SSE0B
+# YG5DAosAELCzf1buNjxtd1kVq1I0AGceVZb0p3VeHMbmYzXyop8lH4mmQjg5rKqK
+# DfbwnyKyjt0Vol5O9/Ilb6CtycDYGPkBkg1LFuVYo5SrSHpQyotZv8Qg2AzcAy03
+# oRawIn9RGq/zu80jZLDl5gUvQa3c6R5fM17NBRtei0CvPuNr3F0n/T8Y4Vu7+DmD
+# HKsQaG0XaUcT0rVWCC/2JaYoE6Tcq2UChPvmaICfVg8cgXVFdpy02AGbfV00ur7T
+# kiG963bSY5mfzrzSbdtoGtKkQUMaBwp4kMN5QOS/BSKFzewVaEi7Qw538q9AlYwu
+# zLSNAuregftRm4m3vMTcSdebQgdHSP+YRjESXFyS7PWBpcKpgCa6mRIw7RMWKk+t
+# 37+arrS1J5N8IrhiD/K+i5zmP9vtVsy2G4b2aqpW0ABttMrKHyXfawCBrAxZZEtE
+# 26JEfnP8rg==
 # SIG # End signature block

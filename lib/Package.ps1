@@ -5,6 +5,8 @@ $script:BinaryKinds = 'DLL', 'Program', 'Driver'
 
 function Format-Count { param([int]$Number, [string]$Word) "$Number $Word$(if ($Number -ne 1) { 's' })" }
 
+function Get-ActionWord { param($Record) if ($Record.Action -eq 'Uninstall') { 'uninstallation' } elseif ($Record.Repair) { 'repair' } else { 'installation' } }
+
 function Get-ChangeSummary {
     # Numbers and groups for screen, report and advice. Leaves out temporary files, logs and changes of Windows itself.
     param($Record)
@@ -19,6 +21,7 @@ function Get-ChangeSummary {
         TempLeft = @($file | Where-Object { $_.State -eq 'New' -and -not $_.Noise -and [IntuneAppWatch.Files]::IsTemp($_.Path) })
         Registry = $reg; Areas = @($reg | Group-Object Kind | Sort-Object Count -Descending | ForEach-Object { [pscustomobject]@{ Area = $_.Name; New = @($_.Group | Where-Object { $_.State -in 'New', 'Written' }).Count; Changed = @($_.Group | Where-Object { $_.State -eq 'Changed' }).Count; Removed = @($_.Group | Where-Object { $_.State -eq 'Removed' }).Count } })
         System = @($Record.Items | Where-Object { $_.Group -eq 'System' } | Sort-Object Kind, State, Path); Left = @($Record.Items | Where-Object { $_.Group -eq 'Left' }); Hidden = @($Record.Items | Where-Object { $_.Noise }).Count
+        Logs = @($file | Where-Object { -not $_.Noise -and $_.Kind -eq 'Log' }).Count; Temp = @($file | Where-Object { -not $_.Noise -and $_.Kind -ne 'Log' -and ($_.State -eq 'Temporary' -or [IntuneAppWatch.Files]::IsTemp($_.Path)) }).Count
     }
 }
 
@@ -32,7 +35,8 @@ function Select-MainProgram {
     # The program entry that belongs to the app, not a runtime that was installed with it.
     param($Record)
     $t = Get-NameToken $Record.Name
-    return $Record.Programs | Sort-Object @{ e = { $_.Hidden } }, @{ e = { Get-TokenScore $t $_.Name }; Descending = $true }, @{ e = { [double]"0$($_.SizeKB)" }; Descending = $true } | Select-Object -First 1
+    # An empty list comes back from the file as one object without a name.
+    return $Record.Programs | Where-Object { $_ -and $_.Name } | Sort-Object @{ e = { $_.Hidden } }, @{ e = { Get-TokenScore $t $_.Name }; Descending = $true }, @{ e = { [double]"0$($_.SizeKB)" }; Descending = $true } | Select-Object -First 1
 }
 
 function Select-MainFile {
@@ -47,7 +51,7 @@ function Select-MainFile {
 function Get-PackageAdvice {
     # Facts and suggestions for the Intune app, and points to check before production. Only from what was measured.
     param($Record)
-    $s = Get-ChangeSummary $Record; $fact = New-Object System.Collections.Generic.List[object]; $check = New-Object System.Collections.Generic.List[object]
+    $s = Get-ChangeSummary $Record; $fact = [System.Collections.Generic.List[object]]::new(); $check = [System.Collections.Generic.List[object]]::new()
     $add = { param($n, $v) if ("$v") { $fact.Add([pscustomobject]@{ Name = $n; Value = "$v" }) } }
     $say = { param($level, $text) $check.Add([pscustomobject]@{ Level = $level; Text = $text }) }
     $few = { param($list, $max = 4) (@($list | Select-Object -First $max) -join ', ') + $(if (@($list).Count -gt $max) { " and $(@($list).Count - $max) more" }) }
@@ -114,9 +118,10 @@ function Get-PackageAdvice {
 function Get-ChangeNote {
     # Where the list comes from and what can be missing, in plain words.
     param($Record)
-    $n = @(if ($Record.Live) { 'Noted live while the installation was running, until one minute after its end.' }
-        else { "The tool was not recording when this installation started. The list contains what was created or written on drive $env:SystemDrive in that time. Deleted files and keys and the values from before are missing.$(if (-not $Record.Complete) { ' The search was stopped because it took too long, so files can be missing.' })" })
-    if ($Record.Live -and -not $Record.Before) { $n += 'The installation started before the copy of the registry was ready. So new and changed keys are shown together as Written, and removed keys are missing.' }
+    $word = Get-ActionWord $Record
+    $n = @(if ($Record.Live) { "Noted live while the $word was running, until one minute after its end." }
+        else { "The tool was not recording when this $word started. The list contains what was created or written on drive $env:SystemDrive in that time. Deleted files and keys and the values from before are missing.$(if (-not $Record.Complete) { ' The search was stopped because it took too long, so files can be missing.' })" })
+    if ($Record.Live -and -not $Record.Before) { $n += 'It started before the copy of the registry was ready. So new and changed keys are shown together as Written, and removed keys are missing.' }
     if (-not $Record.Admin) { $n += 'The tool ran without administrator rights. Some protected registry keys and the registry of other users are missing.' }
     $n += 'Windows does not say which program made a change. Changes of other programs at the same time can be in the list.'
     return , $n
@@ -125,7 +130,7 @@ function Get-ChangeNote {
 function Write-ChangeSummary {
     # Short version for the console. Everything else is in the report.
     param($Record)
-    $a = Get-PackageAdvice $Record; $s = $a.Summary; $verb = if ($Record.Action -eq 'Uninstall') { 'UNINSTALLATION' } else { 'INSTALLATION' }
+    $a = Get-PackageAdvice $Record; $s = $a.Summary; $verb = (Get-ActionWord $Record).ToUpperInvariant()
     Write-Host ''; Write-Host "  WHAT THIS $verb CHANGED" -ForegroundColor Cyan
     Write-Wrapped "Files: $($s.New.Count) new, $($s.Changed.Count) changed, $($s.Removed.Count) removed$(if ($s.Size) { ", $(Format-Size $s.Size)" })$(if ($s.Kinds.Count) { " ($((($s.Kinds | Select-Object -First 5) | ForEach-Object { "$($_.Count) $($_.Kind)" }) -join ', '))" })" '  ' '' 'White'
     foreach ($f in ($s.Folders | Select-Object -First 6)) { Write-Host ("  {0,7} files {1,6} DLL/EXE {2,10}  {3}" -f $f.Files, $f.Binaries, (Format-Size $f.Size), $f.Folder) }
@@ -154,7 +159,7 @@ function Add-ChangeSection {
     # The short version inside the normal report of an app.
     param($Html, $Record, [string]$Link)
     $ap = { param($x) [void]$Html.AppendLine($x) }; $a = Get-PackageAdvice $Record; $s = $a.Summary
-    $word = if ($Record.Action -eq 'Uninstall') { 'uninstallation' } else { 'installation' }; $size = if ($s.Size) { ", $(Format-Size $s.Size)" }
+    $word = Get-ActionWord $Record; $size = if ($s.Size) { ", $(Format-Size $s.Size)" }
     $more = if ($Link) { ' <a href="' + (Protect-Html ([uri]::EscapeDataString($Link))) + '">Report with all changes</a>' }
     & $ap "<section><h2>What this $word changed</h2><p>$(Protect-Html (Get-ChangeCount $Record))$size.$more</p>"
     Add-AdviceHtml $Html $a
@@ -219,23 +224,33 @@ function Save-ChangeReport {
     return New-ChangeReport $Record (Join-Path $Folder "$(Get-SafeName $Record.Name)_$($Record.Start.ToString('yyyyMMdd-HHmmss'))_$word-changes.html")
 }
 
+function Find-AppChange {
+    # The saved list of changes of the last installation. Without one it searches the drive and the registry, except with -NoSearch.
+    param($Live, [string]$Id, [string]$Folder, [switch]$NoSearch)
+    $out = [pscustomobject]@{ Record = $null; Note = ''; CanSearch = $false }
+    if ($Live -and -not $Live.Session.Live) { $out.Note = 'These logs were copied from another device. The changes are only known on the device itself.'; return $out }
+    $last = Get-Installation $Live $Id | Select-Object -Last 1
+    if (-not $last) { $out.Record = Find-ChangeRecord $Folder $Id }
+    else {
+        $out.Record = Find-ChangeRecord $Folder $Id $last.Start; $now = Get-Date
+        if (-not $out.Record -and (-not $last.End -or ($script:Recorder -and $last.Start -ge $script:Recorder.Started -and $now -lt $last.To.AddSeconds(30)))) { $out.Note = "$($last.Name) is still being installed, or has just finished. The list is ready about one minute after the end."; return $out }
+        if (-not $out.Record -and $NoSearch) { $out.CanSearch = $true; $out.Note = "The tool was not recording when this $(if ($last.Action -eq 'Uninstall') { 'uninstallation' } elseif ($last.Repair) { 'repair' } else { 'installation' }) ran. It can search the drive and the registry for what was written in that time."; return $out }
+        if (-not $out.Record) {
+            Write-Wrapped 'The tool was not recording when this installation ran. Searching the drive and the registry for what was written in that time (one to two minutes)...' '  ' '' 'DarkGray'
+            Import-ChangeSource; $out.Record = Search-ChangeRecord $last $Folder
+        }
+    }
+    if (-not $out.Record) {
+        $st = if ($Live -and $Id -notmatch '^\{' -and $Live.Session.Policies["$Id".ToLowerInvariant()]) { Get-AppState $Live.Session $Id }
+        $out.Note = if ($st) { Get-NoChangeText $Live.Session $st (Get-Verdict $st (Get-Date)) } else { 'The event log does not contain the start of an installation of this app, so the tool cannot say what it changed.' }
+    }
+    return $out
+}
+
 function Show-ChangeReport {
     # Finds or creates the list of changes for one app, writes the summary and the report, and opens the report. Used by L and T.
     param($Live, [string]$Id, [string]$Folder, [string]$ReportFolder, $Record, [switch]$NoOpen)
-    if ($Live -and -not $Live.Session.Live) { Write-Wrapped 'These logs were copied from another device. The changes are only known on the device itself.' '  ' '' 'Yellow'; return }
-    if (-not $Record) {
-        $last = Get-Installation $Live $Id | Select-Object -Last 1
-        if (-not $last) { $Record = Find-ChangeRecord $Folder $Id }
-        else {
-            $Record = Find-ChangeRecord $Folder $Id $last.Start; $now = Get-Date
-            if (-not $Record -and (-not $last.End -or ($script:Recorder -and $last.Start -ge $script:Recorder.Started -and $now -lt $last.To.AddSeconds(30)))) { Write-Wrapped "$($last.Name) is still being installed, or has just finished. The list is ready about one minute after the end." '  ' '' 'Yellow'; return }
-            if (-not $Record) {
-                Write-Wrapped 'The tool was not recording when this installation ran. Searching the drive and the registry for what was written in that time (one to two minutes)...' '  ' '' 'DarkGray'
-                Import-ChangeSource; $Record = Search-ChangeRecord $last $Folder
-            }
-        }
-    }
-    if (-not $Record) { Write-Wrapped 'The logs do not contain the start of an installation of this app (any more), so the time for the search is not known.' '  ' '' 'Yellow'; return }
+    if (-not $Record) { $r = Find-AppChange $Live $Id $Folder; $Record = $r.Record; if (-not $Record) { Write-Wrapped $r.Note '  ' '' 'Yellow'; return } }
     Write-Host ''; Write-Host "  $($Record.Name)" -ForegroundColor White; Write-ChangeSummary $Record
     try { $f = Save-ChangeReport $Record $ReportFolder } catch { Write-Wrapped "The report could not be saved: $($_.Exception.GetBaseException().Message)" '  ' '' 'Yellow'; return }
     Write-Host ''; Write-Host "  Report with all changes: $f" -ForegroundColor Green; Write-Host '  The Excel list (CSV) is next to it.' -ForegroundColor DarkGray
@@ -244,43 +259,43 @@ function Show-ChangeReport {
 }
 
 # SIG # Begin signature block
-# MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCACwENoqR0byEqo
-# AMepr7pjZwoSrAGC48GE4z7OpzpplKCCBBAwggQMMIICdKADAgECAggIKauryask
-# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
-# JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
-# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
-# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
-# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
-# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
-# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
-# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
-# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
-# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
-# BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
-# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
-# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
-# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
-# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
-# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
-# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
-# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
-# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
-# BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
-# AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCAlpDiY95eBXDElRohOHreJVGTqPB8bVLL/iW20m6M9PTANBgkqhkiG9w0BAQEF
-# AASCAYAUQkGYTDSj+vOTHuiM0VzGuurkjRbW4DqUD8ccYzLdXaGLIxX4fTUgzCKq
-# ZmCQkOEhIgm3J6uBq9tzBR9kQEpapEtvNuh2wkvHsSKgZCazOWWgIEifelbccRVv
-# KivB21iNhvefiqlO71h+hZw/LztrS2si6l1hia5YSAxYl73y9E4e96do6FaR1WaN
-# X5b9ujEraHntD3WqKUzzWmeDE+YzBxAxDRBgo+aNMMfG86D5zFvHy1Bc+Oiq0IoU
-# b6WAQvFIKa4gOewmbEzmO2VmE7hFdOsvGff77r2m+nKiT08KgkwTQ97FkdLfZAu/
-# towmcb6EdwwXCLDxb1FHqSsjy9vSp2O8KeoOt7BS+XZy2d4j7OMVam7w8eGWeTUo
-# oKOf53MjbBOibQn4rE9yKY/MqMYKA7KjUBxWVrnor0M2T/egRZP6N4RAifZJoFr1
-# Uh1/qjqDKfRNolbP07Zw6XUfITqB7IFaZziGItVzzl8w6MOXVfpnWuOYCGMpOj5L
-# OJJnZ5o=
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB7/PiCcIpjFPqn
+# qsi2tJa7LPcO3kd00O10WEpHq5HKSqCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
+# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
+# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
+# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
+# MSIEIGBBom9hbLECsSTX+EHSoLwJeG/t5FRxLfPaxzQlYRKfMA0GCSqGSIb3DQEB
+# AQUABIIBgBeINiNZ7L4x+gS/mGxKGoZImbTkAL1PdeuLylQdi9uDdXjOYKodJMcZ
+# qgxZuFmR0CUlQmAdU0MtWhL6ZrPb6hDX39FrnqQx4x1sYmLE4KMzpFzR4nz8Vnkg
+# xEFuAiKDd/SXSM2eFpwXNHotN4ZVZPs24bhhParelfL4SrhqYNB0r+F/jRL/zkef
+# TR3UGRG0XZ2xoNe8C4Gv7c1XPS/tLtyxhKtEVwmB2bAr5OvFLoTxtdb+pGm88Wmf
+# bdaU/XT/2TGgfTYpW8nu6E8P7FUAeezlVz5KpCc3AIfm/EK7dss/iJy4wLiz4te5
+# KN0aC9x21X5aUBpyZwOKmyCNrOaHaXQW5Ui/Yr+o8Sfm6UDhplMm+YCFgTySU86L
+# O1laaxm6V9NNZfHaTyc+dRXGPx72Y1fDjjUY99nXGPDrkdV5ce1XAV7hNQp7EEop
+# ZTTHzqMGOnC0lUDO4D9W9drN0E+7xG9zpynm5CJfXT3SVPntDK+cTAaduElG5X5A
+# 77jW4dCU8Q==
 # SIG # End signature block

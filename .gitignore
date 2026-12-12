@@ -2,3 +2,5 @@
 /Database/
 /Reports/
 /Changes/
+# Errors of the tool. Names are masked, but keep them out anyway.
+/Logs/

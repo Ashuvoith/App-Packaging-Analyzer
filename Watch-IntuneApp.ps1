@@ -21,6 +21,9 @@
 .EXAMPLE
     .\Watch-IntuneApp.ps1 "7-Zip" -LogPath D:\CollectedLogs -Once
     Analyses logs copied from another device.
+.EXAMPLE
+    .\Watch-IntuneApp.ps1 -SelfCheck
+    Checks what the tool can read and use on this device: logs, rights, event logs, internet, AI, database and signature.
 #>
 [CmdletBinding()]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'Interactive console tool.')]
@@ -35,6 +38,8 @@ param(
     [string[]]$PackageLogPath = @((Join-Path $env:windir 'Logs\Software')),
     # Folder for the HTML reports.
     [string]$ReportPath,
+    # Folder for "Download logs" in the window. Default: the desktop.
+    [string]$LogFolder,
     [ValidateRange(2, 300)][int]$PollSeconds = 5,
     [ValidateRange(1, 90)][int]$LookbackDays = 7,
     # Do not search for articles.
@@ -59,15 +64,20 @@ param(
     [switch]$NoDatabase,
     # Show the known errors (of one app or of all apps) and stop.
     [switch]$ShowDatabase,
+    # Check logs, rights, event logs, internet, AI, database and signature, then stop.
+    [switch]$SelfCheck,
     # Open the report in the browser when a final result is found.
     [switch]$OpenReport,
     # Ask: question at the start. Live: list of all apps. App: one app by name. Both: two windows.
-    [ValidateSet('Ask', 'Live', 'App', 'Both')][string]$View = 'Ask',
+    # Window: the graphical window.
+    [ValidateSet('Ask', 'Live', 'App', 'Both', 'Window')][string]$View = 'Ask',
+    # No Windows notification when an app was installed or failed.
+    [switch]$NoNotice,
     # Used by the tool itself for the second window.
     [Parameter(DontShow)][string]$PickFile
 )
 
-foreach ($part in 'Knowledge', 'LogEngine', 'Device', 'Web', 'Ai', 'LocalAi', 'Copilot', 'Database', 'Report', 'Files', 'Changes', 'Package', 'Suspect', 'Live', 'Windows') { . (Join-Path $PSScriptRoot "lib\$part.ps1") }
+foreach ($part in 'Knowledge', 'LogEngine', 'ConfigMgr', 'Device', 'ToolLog', 'Installer', 'Web', 'Ai', 'LocalAi', 'Copilot', 'Database', 'Report', 'Files', 'Changes', 'Package', 'Checked', 'Suspect', 'Live', 'Windows', 'Notice', 'Feedback', 'Bundle', 'Solution', 'Audit', 'Window') { . (Join-Path $PSScriptRoot "lib\$part.ps1") }
 
 $script:DefaultLogPath = Join-Path $env:ProgramData 'Microsoft\IntuneManagementExtension\Logs'
 $script:WatchedLogs = 'AppWorkload', 'AppActionProcessor', 'IntuneManagementExtension'
@@ -75,7 +85,7 @@ $script:WatchedLogs = 'AppWorkload', 'AppActionProcessor', 'IntuneManagementExte
 function New-Session {
     # Loads the logs of the last days and prepares one reader per log for live watching.
     param([string]$Path, [int]$Days)
-    $s = [pscustomobject]@{ Path = $Path; Live = ($Path.TrimEnd('\') -eq $script:DefaultLogPath); Policies = @{}; Readers = @(); Entries = @{}; States = @{}; Active = @{}; NewApps = New-Object System.Collections.Generic.List[string]; Seq = 0; LastCheckin = $null; LastTime = $null }
+    $s = [pscustomobject]@{ Path = $Path; Live = ($Path.TrimEnd('\') -eq $script:DefaultLogPath); Policies = @{}; Readers = @(); Entries = @{}; States = @{}; Active = @{}; NewApps = New-Object System.Collections.Generic.List[string]; Seq = 0; LastCheckin = $null; LastTime = $null; Cm = $null }
     $history = foreach ($n in $script:WatchedLogs) {
         $r = New-LogReader (Join-Path $Path "$n.log"); $s.Readers += $r
         $files = @(Get-ChildItem -LiteralPath $Path -Filter "$n-*.log" -File -ErrorAction SilentlyContinue | Where-Object { -not $s.Live -or $_.LastWriteTime -ge (Get-Date).AddDays(-$Days) } | Sort-Object LastWriteTime)
@@ -84,6 +94,7 @@ function New-Session {
     }
     foreach ($h in $history) { [void](Import-PolicyText $h.Text $s.Policies) }
     foreach ($h in $history) { Split-LogEntry $h.Text $h.Reader $s $s.Entries }
+    Open-CmLog $s $Days
     return $s
 }
 
@@ -102,26 +113,57 @@ function Update-Session {
     foreach ($k in $fresh.Keys) {
         $state = $Session.States[$k]
         if ($state) { foreach ($e in (Select-InOrder $fresh[$k].ToArray())) { Update-AppState $state $e } }
-        else { if (-not $Session.Entries.ContainsKey($k)) { $Session.Entries[$k] = New-Object System.Collections.Generic.List[object] }; $Session.Entries[$k].AddRange($fresh[$k]) }
+        else { if (-not $Session.Entries.ContainsKey($k)) { $Session.Entries[$k] = [System.Collections.Generic.List[object]]::new() }; $Session.Entries[$k].AddRange($fresh[$k]) }
     }
     foreach ($st in $Session.States.Values) { $st.LastCheckin = $Session.LastCheckin }
-    return @($fresh.Keys)
+    return @($fresh.Keys) + @(Update-CmSession $Session)
 }
 function Select-Policy {
-    param([object[]]$Found, [bool]$Ask)
-    if ($Found.Count -le 1 -or -not $Ask) { return $Found[0] }
-    # A typed name can match many apps. A full match or an app ID needs no question.
-    Write-Host ''; Write-Host "  $($Found.Count) apps match:" -ForegroundColor Cyan
-    $show = [math]::Min(20, $Found.Count)
-    for ($i = 0; $i -lt $show; $i++) { Write-Host ("  {0,2}. {1}  [{2}]" -f ($i + 1), $Found[$i].Name, $script:IntentNames[[int]$Found[$i].Intent]) }
-    $a = Read-Host '  Number (Enter = 1)'
-    $n = 1; if ($a -and -not [int]::TryParse($a, [ref]$n)) { $n = 1 }
-    return $Found[[math]::Max(0, [math]::Min($show, $n) - 1)]
+    # One word of the name is enough: shows what was found and lets the user confirm. Returns nothing when it is none of them.
+    param([object[]]$Found, [bool]$Ask, [string]$Typed, [switch]$Similar)
+    if (-not $Ask) { return $Found[0] }
+    # A full name or an app ID needs no question.
+    $t = $Typed.Trim().Trim('{', '}'); $same = @($Found | Where-Object { $_.Name -eq $t -or "$($_.Id)" -eq $t }); if ($same.Count -eq 1) { return $same[0] }
+    while ($true) {
+        if ($Found.Count -eq 1) {
+            Write-Host ''; Write-Host "  $(if ($Similar) { 'Not found like this. Do you mean:' } else { 'Found:' }) " -ForegroundColor Cyan -NoNewline; Write-Host "$($Found[0].Name)  [$(Get-IntentText $Found[0])]" -ForegroundColor White
+            if ("$(Read-Host '  Is this the app? (Enter = yes, N = no)')".Trim() -in 'n', 'no') { return }
+            return $Found[0]
+        }
+        Write-Host ''; Write-Host "  $(if ($Similar) { "Not found like this. $($Found.Count) similar apps:" } else { "$($Found.Count) apps match:" })" -ForegroundColor Cyan
+        $show = [math]::Min(20, $Found.Count)
+        for ($i = 0; $i -lt $show; $i++) { Write-Host ("  {0,2}. {1}  [{2}]" -f ($i + 1), $Found[$i].Name, (Get-IntentText $Found[$i])) }
+        if ($Found.Count -gt $show) { Write-Host "      ... and $($Found.Count - $show) more" -ForegroundColor DarkGray }
+        $a = "$(Read-Host '  Number, or one more word of the name (Enter = 1, 0 = none of them)')".Trim(); $n = 0
+        if (-not $a) { return $Found[0] }
+        if ([int]::TryParse($a, [ref]$n)) { if ($n -eq 0) { return }; if ($n -ge 1 -and $n -le $show) { return $Found[$n - 1] }; Write-Host "  There is no number $n." -ForegroundColor Yellow; continue }
+        $map = @{}; foreach ($f in $Found) { $map["$($f.Id)"] = $f }; $less = @(Find-App $a $map); if (-not $less.Count) { $less = @(Find-SimilarApp $a $map) }
+        if ($less.Count) { $Found = $less } else { Write-Host "  None of them contains '$a'." -ForegroundColor Yellow }
+    }
+}
+
+function Wait-App {
+    # The app is not in the logs yet. Looks again and again, and shows every app that Intune starts to work on, because its name can be different.
+    # Returns B or Q, or the key of the app.
+    param($Live, [string]$Name, [string]$Back)
+    $s = $Live.Session; $offer = ''
+    Write-Host ''; Write-Host "  '$Name' is not in the Intune logs yet ($($s.Policies.Count) apps known)." -ForegroundColor Yellow
+    Write-Wrapped 'Intune writes the name of an optional app only after you click Install in the Company Portal. This can take some minutes. The tool keeps looking and starts by itself.' '  ' '' 'Gray'
+    Write-Host "  $Back  [Q] quit" -ForegroundColor DarkGray
+    while ($true) {
+        if ($s.Live) { Write-Host "`r  Looking... $((Get-Date).ToString('HH:mm:ss')) " -ForegroundColor Green -NoNewline }
+        $k = Wait-Key $PollSeconds
+        if ($k -eq 'Q') { Write-Host ''; return 'Q' }; if ($k -in 'B', 'N') { Write-Host ''; return 'B' }
+        if ($k -eq 'Y' -and $offer) { Write-Host ''; return $offer }
+        $keys = @(Update-LiveList $Live); $f = @(Find-App $Name $s.Policies)
+        if ($f.Count) { Write-Host ''; Write-Host "  Now in the logs: $($f[0].Name)" -ForegroundColor Green; return "$($f[0].Id)" }
+        foreach ($x in $keys) { $r = $Live.Rows[$x]; if ($r) { $offer = $x; Write-Host "`r  Intune works on: $($r.Name) - $($r.Status).  [Y] = this is my app" -ForegroundColor Cyan } }
+    }
 }
 
 function Get-AiAnswer {
     # Copilot first if the user signed in, then a model on this device.
-    param($Analysis)
+    param($Analysis, [switch]$NoBrowser)
     $words = Get-RedactionList $RedactWord $Analysis.State.Name; $before = ''
     if ($Ai -ne 'Local' -and (Get-CopilotSetting).On) {
         Write-Host '  Asking Copilot...' -ForegroundColor DarkGray
@@ -129,7 +171,10 @@ function Get-AiAnswer {
         if ($r.Used -or $Ai -eq 'Copilot') { return (Add-AiFileNote $r) }
         $before = "$($r.Problem) "
     }
-    elseif ($Ai -eq 'Copilot') { return Invoke-CopilotFallback $Analysis $words }
+    elseif ($Ai -eq 'Copilot') {
+        if (-not $NoBrowser) { return Invoke-CopilotFallback $Analysis $words }
+        return [pscustomobject]@{ Used = $false; Cloud = $true; Engine = 'Microsoft Copilot Chat'; Model = ''; Answer = ''; Problem = 'Copilot is not signed in. Click Ask AI to open Copilot Chat in the browser with the masked facts.'; Prompt = (New-AiPrompt $Analysis $words) }
+    }
     Write-Host '  Looking for a local AI model (an answer can take a few minutes)...' -ForegroundColor DarkGray
     $r = Invoke-AiFallback $Analysis $AiEndpoint $AiModel $words
     if ($r.Problem) { $r.Problem = $before + $r.Problem }
@@ -159,17 +204,31 @@ function Invoke-AiKey {
 
 function Invoke-Analysis {
     # Collects all evidence around the last attempt and improves the verdict with it.
-    param($Session, $State, $Verdict)
-    $an = [pscustomobject]@{ State = $State; Verdict = $Verdict; Live = $Session.Live; IsAdmin = (Test-Admin); Rules = @(); ScriptRun = $null; PackageLogs = @(); Events = @(); EventsNotReadable = @(); Registry = @(); Installed = @(); Coverage = @(); Related = @(); Web = $null; Ai = $null; Known = $null; Saved = ''; Changes = $null; ChangeLink = ''; Suspect = $null }
+    # A source that fails does not stop the rest: it is shown as "not checked" with the reason.
+    # OnStep is called when the logs are read and when the articles are found, so the window can show them before the AI answers.
+    param($Session, $State, $Verdict, [scriptblock]$OnStep)
+    $own = Get-AppSource $State.Policy; if ($own -ne 'Intune') { Set-CmName $Session $State }
+    $an = [pscustomobject]@{ State = $State; Verdict = $Verdict; Live = $Session.Live; IsAdmin = (Test-Admin); Rules = @(); ScriptRun = $null; PackageLogs = @(); Events = @(); EventsNotReadable = @(); EventsNotThere = @(); Registry = @(); Installed = @(); Coverage = @(); Related = @(); Web = $null; Ai = $null; Known = $null; Saved = ''; Changes = $null; ChangeLink = ''; Suspect = $null; Period = $null; Places = @()
+        NotChecked = @(); LogPath = $Session.Path; Installer = $null; Solution = $null; Check = $null }
+    $step = { param($name) if ($OnStep) { try { $an.Solution = Get-Solution $an; & $OnStep $name $an } catch { Write-ToolError "Step $name" $_ } } }
     $v = $Verdict
     $from = $v.From; if (-not $from) { $from = $State.CycleStart }
     $to = if ($v.To) { $v.To.AddMinutes(5) } elseif ($Session.Live) { Get-Date } else { $State.LastEntry }
     $attempt = if ($State.Attempts.Count) { $State.Attempts[$State.Attempts.Count - 1] } else { $null }
 
-    $an.Rules = @(Test-DetectionRule $State.Policy $Session.Live)
-    if ($an.Rules | Where-Object { $_.Type -eq 'Script' }) { $an.ScriptRun = Get-ScriptRun $Session.Path $State.Id $null }
-    $an.PackageLogs = @(Get-PackageLog $State $Session.Path $(if ($Session.Live) { $PackageLogPath } else { @() }) $(if ($attempt) { $attempt.Start } elseif ($v.Status -eq 'FAILED') { $from } else { $null }) $(if ($attempt) { $to } else { $null }) | Select-Object -First 6)
-    $an.Coverage = @(Get-LogCoverage $State $Session.Path $(if ($from) { $from.AddMinutes(-2) } else { $null }) $to)
+    $an.Period = [pscustomobject]@{ From = $(if ($from) { $from.AddMinutes(-2) } else { $null }); To = $to; EventFrom = $null; EventTo = $null }
+    # Copied logs from "Download logs": the installer logs are in the folder next to the Intune logs.
+    $copied = if (-not $Session.Live) { Join-Path (Split-Path $Session.Path -Parent) 'Installer logs' } else { '' }
+    $more = @(if ($Session.Live) { $PackageLogPath } elseif ($copied -and (Test-Path -LiteralPath $copied)) { $copied })
+    $an.Places = @(if ($own -ne 'Intune') { $Session.Cm.Folder }; $Session.Path; $more)
+    $an.Rules = @(Invoke-Source $an 'Detection rules' { Test-DetectionRule $State.Policy $Session.Live } @())
+    if ($an.Rules | Where-Object { $_.Type -eq 'Script' }) { $an.ScriptRun = Invoke-Source $an 'Detection script result' { Get-ScriptRun $Session.Path $State.Id $null } }
+    $an.Installer = Get-InstallerType $State.Policy @() $attempt
+    $temp = @(if ($Session.Live) { Get-InstallerLogPlace $an.Installer | Where-Object { $more -notcontains $_ } })
+    $an.PackageLogs = @(Invoke-Source $an 'Installer logs' { Get-PackageLog $State $Session.Path $more $(if ($attempt) { $attempt.Start } elseif ($v.Status -eq 'FAILED') { $from } else { $null }) $(if ($attempt) { $to } else { $null }) -TempPath $temp } @() | Select-Object -First 6)
+    $an.Installer = Get-InstallerType $State.Policy $an.PackageLogs $attempt
+    Set-ScriptRuleResult $an
+    if ($own -eq 'Intune') { $an.Coverage = @(Invoke-Source $an 'Overview of the Intune logs' { Get-LogCoverage $State $Session.Path $(if ($from) { $from.AddMinutes(-2) } else { $null }) $to } @()) }
     foreach ($d in (@($State.Policy.FlatDependencies) | Where-Object { $_ -and $_.ChildId -and $_.AppId -eq $State.Id })) {
         $p = $Session.Policies["$($d.ChildId)".ToLowerInvariant()]
         $an.Related += [pscustomobject]@{ Kind = $(if ([int]$d.Type -eq 0) { 'Depends on' } else { 'Replaces' }); Id = $d.ChildId; Name = $(if ($p) { $p.Name } else { 'Unknown app' }) }
@@ -177,28 +236,31 @@ function Invoke-Analysis {
     $by = @($State.Report.ReportingImpact.ImpactingApps | Where-Object { $_.AppId -and [int]$_.RelationshipType -eq 1 } | Select-Object -First 1)
     if ($v.Status -eq 'REPLACED' -and $by.Count) { $p = $Session.Policies["$($by[0].AppId)".ToLowerInvariant()]; $n = if ($p) { $p.Name } else { 'Unknown app' }; $v.Why.Add("The newer app: $n"); $an.Related += [pscustomobject]@{ Kind = 'Replaced by'; Id = $by[0].AppId; Name = $n } }
     if ($Session.Live) {
-        $an.Registry = @(Get-ImeRegistryState $State.Id)
+        $an.Registry = @(Invoke-Source $an 'Intune status in the registry' { Get-ImeRegistryState $State.Id } @())
         $tokens = Get-NameToken $State.Name; $word = $tokens | Where-Object { $_ -match '\p{L}{3,}' } | Select-Object -First 1
-        $an.Installed = @(Get-UninstallEntry | Where-Object { $_.Name -and ((Get-TokenScore $tokens $_.Name) -ge 0.5 -or ($word -and $_.Name -match "(?i)\b$([regex]::Escape($word))\b")) } | Select-Object -First 8)
+        $an.Installed = @(Invoke-Source $an 'Installed programs' { Get-UninstallEntry | Where-Object { $_.Name -and ((Get-TokenScore $tokens $_.Name) -ge 0.5 -or ($word -and $_.Name -match "(?i)\b$([regex]::Escape($word))\b")) } | Select-Object -First 8 } @())
         $ef = if ($from) { $from.AddMinutes(-2) } else { (Get-Date).AddHours(-24) }; if (-not $attempt -and $ef -lt (Get-Date).AddHours(-24)) { $ef = (Get-Date).AddHours(-24) }
         $et = if ($attempt -and $to) { $to } else { Get-Date }
-        $r = Get-RelatedEvent $State $ef $et; $an.Events = $r.Events; $an.EventsNotReadable = $r.NotReadable
+        $r = Invoke-Source $an 'Event Viewer' { Get-RelatedEvent $State $ef $et }
+        if ($r) { $an.Events = $r.Events; $an.EventsNotReadable = $r.NotReadable; if ($r.PSObject.Properties['NotThere']) { $an.EventsNotThere = $r.NotThere } }
+        $an.Period.EventFrom = $ef; $an.Period.EventTo = $et
     }
-    if ($Session.Live -and $attempt -and $script:ChangePath) { try { $an.Changes = Find-ChangeRecord $script:ChangePath $State.Id $attempt.Start } catch { Write-Verbose $_.Exception.Message } }
-    if ($v.Status -ne 'FAILED') { $an.Saved = Save-TestResult $an; return $an }
+    if ($Session.Live -and $attempt -and $script:ChangePath) { $an.Changes = Invoke-Source $an 'List of changes' { Find-ChangeRecord $script:ChangePath $State.Id $attempt.Start } }
+    $an.Check = Invoke-Source $an 'Package check' { Get-PackageCheck $an }
+    if ($v.Status -ne 'FAILED') { $an.Saved = Save-TestResult $an; $an.Solution = Get-Solution $an; return $an }
 
     # --- better reasons than the plain exit code
-    $codes = New-Object System.Collections.Generic.List[object]; $topic = ''
+    $codes = [System.Collections.Generic.List[object]]::new(); $topic = ''
     $blocks = @($an.Events | Where-Object { $_.Block -and $_.Related })
     if ($blocks.Count) {
         $b = $blocks[$blocks.Count - 1]; $v.Headline = "$($b.Log) blocked a file of this app"; $topic = "$($b.Log) blocked"
         $v.Why.Insert(0, "$($b.Log) event $($b.Id): $($b.Message.Substring(0, [math]::Min(300, $b.Message.Length)))")
         $v.Fix.Insert(0, 'Ask the security team for an allow rule for this file (publisher rule if the file is signed), or test on a device without this policy.')
     }
-    if ($v.Code -and $v.Code.Hex -eq '0x87D1041C') {
+    if ($v.Code -and $v.Code.Hex -in '0x87D1041C', '0x87D00324') {
         $topic = 'detection rule'
         foreach ($r in ($an.Rules | Where-Object { $_.Result -eq 'No match' })) { $v.Why.Add("Rule: $($r.Rule). On the device: $($r.Actual)."); if ($r.Hint) { $v.Fix.Insert(0, $r.Hint) } }
-        if ($an.Rules.Count -and -not ($an.Rules | Where-Object { $_.Result -ne 'Match' })) { $v.Why.Add('The detection rule matches NOW. The installer probably finished in the background after Intune had already checked.'); $v.Fix.Insert(0, 'Let the install command wait until the real setup process has ended (for example Start-Process -Wait, or wait for the child process).') }
+        if (@($an.Rules | Where-Object { $_.Type -ne 'Script' }).Count -and -not ($an.Rules | Where-Object { $_.Result -ne 'Match' })) { $v.Why.Add('The detection rule matches NOW. The installer probably finished in the background after Intune had already checked.'); $v.Fix.Insert(0, 'Let the install command wait until the real setup process has ended (for example Start-Process -Wait, or wait for the child process).') }
         foreach ($r in ($an.Rules | Where-Object { $_.Result -eq 'Not tested' -and $_.Hint })) { $v.Fix.Insert(0, $r.Hint) }
         if ($an.ScriptRun) { if ($an.ScriptRun.Error) { $v.Why.Add("The detection script reported an error: $($an.ScriptRun.Error)") } elseif ($an.ScriptRun.ExitCode -eq 0 -and -not $an.ScriptRun.Output) { $v.Why.Add('The detection script ended with 0 but wrote no text. Intune needs both.'); $v.Fix.Insert(0, 'Add Write-Output "Detected" before exit 0 in the detection script.') } elseif ($an.ScriptRun.ExitCode) { $v.Why.Add("The detection script ended with exit code $($an.ScriptRun.ExitCode). Intune needs 0 and output text.") } }
         if ($an.Installed.Count) { $i = $an.Installed[0]; $v.Why.Add("Windows lists this as installed: $($i.Name) $($i.Version) ($($i.Scope), key $($i.Key)).") }
@@ -209,32 +271,100 @@ function Invoke-Analysis {
             if ($mi.Known -and -not $blocks.Count) { $v.Headline = "$($mi.Title) (MSI error $($p.Code))" }
             foreach ($x in @($v.Fix | Where-Object { $_ -like 'No MSI log*' })) { [void]$v.Fix.Remove($x) } }
         elseif ($p.Kind -eq 'Deployment log' -and $p.Code -and (-not $v.Code -or $p.Code -ne $v.Code.Code)) { $x = Get-ErrorInfo $p.Code; $v.Why.Add("The deployment log $($p.Name) shows exit code $($p.Code): $($x.Title)."); $codes.Add($x) }
+        elseif ($p.Kind -eq 'PSADT log' -and $p.Detail) {
+            $v.Why.Add("The PSAppDeployToolkit log $($p.Name): $($p.Detail)")
+            if ($null -ne $p.Code -and (-not $v.Code -or "$($p.Code)" -ne "$($v.Code.Code)")) { $codes.Add((Get-ErrorInfo $p.Code)) }
+        }
+        elseif ($p.Kind -in 'Inno Setup log', 'WiX Burn log', 'InstallShield log' -and $p.Detail) { $v.Why.Add("The $($p.Kind) $($p.Name): $($p.Detail)") }
+        if ($p.Kind -eq 'MSI log' -and $p.PSObject.Properties['Detail'] -and $p.Detail) { $v.Why.Add("MSI log $($p.Name): $($p.Detail)") }
+    }
+    # Exit codes of Inno Setup, NSIS and InstallShield mean something else than the same numbers in Windows.
+    if ($v.Code -and $an.Installer -and $an.Installer.Key -in 'Inno', 'NSIS', 'InstallShield') {
+        $ic = Get-InstallerCodeInfo $an.Installer.Key $v.Code.Code
+        if ($ic) { $v.Why.Insert(0, "$($an.Installer.Name) exit code $($v.Code.Code): $($ic.Text) ($(if ($an.Installer.Sure) { 'type proven by a log' } else { "type guessed from the install command: $($an.Installer.Evidence)" }))") }
     }
     if ($v.Code) { $codes.Insert(0, $v.Code) }
     # Exit codes like 1 or 1603 are only the result. A code from the installer log gives better articles.
     if ($codes.Count -gt 1 -and $codes[0].Win32 -in 1, 1603, 60001) { $first = $codes[0]; $codes.RemoveAt(0); $codes.Add($first) }
-    $svc = if ($Session.Live) { Get-Service IntuneManagementExtension -ErrorAction SilentlyContinue } else { $null }
+    if ($v.Stage -eq 'Check' -and ($store = Get-StoreId $State.Policy)) {
+        for ($i = 0; $i -lt $v.Fix.Count; $i++) { $v.Fix[$i] = $v.Fix[$i].Replace('<package id>', $store) }
+        $x = Get-StoreSearch $Session.Path $store
+        if ($x -and $x.Result -eq 'AppPackageNotFound') { $v.Why.Insert(0, "AgentExecutor.log: $(if ($x.Search -eq 'Ok') { 'the search in the Microsoft Store worked, but it found' } else { 'the search in the Microsoft Store found' }) $(if ($null -ne $x.Found) { $x.Found } else { 'no' }) packages with the ID $store.") }
+    }
+    $svc = if ($Session.Live -and $own -eq 'Intune') { Get-Service IntuneManagementExtension -ErrorAction SilentlyContinue } else { $null }
     if ($svc -and $svc.Status -ne 'Running') { $v.Why.Add('The Intune Management Extension service is not running.'); $v.Fix.Insert(0, 'Start the service IntuneManagementExtension.') }
 
     # Which file is it? Only names from events and logs, compared with the list of changes.
-    $an.Suspect = Get-Suspect $an
-    $an.Known = Get-KnownIssue $an
+    $an.Suspect = Invoke-Source $an 'Suspected file' { Get-Suspect $an }
+    $an.Known = Invoke-Source $an 'Your database' { Get-KnownIssue $an }
+    & $step 'Logs'
     if (-not $NoWeb) {
         Write-Host '  Searching Microsoft, MVP and community articles...' -ForegroundColor DarkGray
         if (-not $topic -and -not $codes.Count) { $topic = "$($v.Stage) failed" }
-        $an.Web = Find-Article $codes.ToArray() $topic $(if ($IncludeAppName) { $State.Name } else { '' })
+        # Without an error code the search uses the words of the first error line, the installer type and the product. No device, user or company names.
+        $text = if (-not $codes.Count) { Get-ErrorQuery $an } else { '' }
+        $an.Web = Invoke-Source $an 'Article search' { Find-Article $codes.ToArray() $topic $(if ($IncludeAppName) { $State.Name } else { '' }) -Product $(if ($own -eq 'Intune') { 'Intune Win32 app' } else { 'Configuration Manager application' }) -Text $text -Installer $(if ($an.Installer.Sure) { $an.Installer.Name } else { '' }) }
     }
     if ($an.Known -and $an.Known.Issue -and $an.Known.Issue.Articles -and (-not $an.Web -or -not $an.Web.Online)) {
         # No internet: show the articles found last time.
         $old = @(ConvertFrom-JsonList $an.Known.Issue.Articles | ForEach-Object { [pscustomobject]@{ Title = $_.Title; Url = $_.Url; Source = $_.Source; Tier = $_.Tier; Excerpt = 'Saved from an earlier search.'; Date = ''; Score = 0 } })
         $an.Web = [pscustomobject]@{ Articles = $old; Online = $false; Asked = 0; NoAnswer = @(); Query = $(if ($v.Code) { $v.Code.Phrase } else { $topic }) }
     }
+    & $step 'Articles'
+    # A failed app always gets an AI opinion when an AI answers directly (Copilot with a sign-in, or the local AI), also when articles were found.
+    # The AI gets the evidence and short article excerpts. -Ai Off asks no AI, -Ai Local only the local one.
+    # Copilot Chat in the browser needs your hands, so it only opens by itself when nothing else helped.
     $noArticle = -not $an.Web -or -not $an.Web.Articles.Count
-    $noFix = -not $an.Known -or -not $an.Known.Issue -or -not "$($an.Known.Issue.MyNote)$($an.Known.Issue.FixFound)"
-    # Articles explain an error code, but not a file of this app. So the AI is also asked when a file is suspected, or when nothing names one and Copilot is ready.
-    $aboutFile = $an.Suspect -and ($an.Suspect.Named -or ($Ai -ne 'Local' -and (Get-CopilotSetting).On))
-    if ($Ai -eq 'Always' -or ($Ai -ne 'Off' -and ($noArticle -or $aboutFile) -and $noFix)) { $an.Ai = Get-AiAnswer $an }
+    if ($Ai -ne 'Off') { $an.Ai = Get-AiAnswer $an -NoBrowser:(-not $noArticle) }
     $an.Saved = Save-TestResult $an
+    $an.Solution = Get-Solution $an
+    return $an
+}
+
+function Invoke-LobAnalysis {
+    # MSI line-of-business apps for the tab "Logs & solution": the evidence of Write-LobResult (registry, events, MSI log) as an analysis.
+    # The tool only reads. OnStep gets Logs and Articles, like Invoke-Analysis.
+    param([string]$Name, [string]$ProductCode, [scriptblock]$OnStep)
+    $m = @(Invoke-Source $null 'MSI products in the registry' { @(Get-LobMsi | Where-Object { $_.ProductCode -eq $ProductCode }) } @())[0]
+    $u = @(Invoke-Source $null 'Installed programs' { @(Get-UninstallEntry | Where-Object { $_.Key -eq $ProductCode }) } @())[0]
+    $shown = if ($u) { $u.Name } elseif ($Name) { $Name } else { $ProductCode }
+    $notChecked = @()
+    $events = @(try { Get-LobEvent (Get-Date).AddDays(-$LookbackDays) | Where-Object { $_.ProductCode -eq $ProductCode } } catch { $notChecked += New-NotChecked 'Event Viewer, Device Management (Admin)' $_.Exception.GetBaseException().Message; Write-ToolError 'LOB events' $_ })
+    $fail = $events | Where-Object { $_.Status -eq 'FAILED' } | Select-Object -Last 1
+    $status = if ($m) { [int]$m.Status } else { 0 }; $lastErr = if ($m) { $m.LastError } else { 0 }
+    $bad = $status -in 30, 60 -or $lastErr -or ($fail -and $status -ne 70)
+    $word = if ($bad) { 'FAILED' } elseif ($status -eq 70) { 'SUCCESS' } elseif (-not $status -and $events.Count) { $events[$events.Count - 1].Status } else { 'IN PROGRESS' }
+    $v = [pscustomobject]@{ Status = $word; Headline = ''; Why = (New-Object System.Collections.Generic.List[string]); Fix = (New-Object System.Collections.Generic.List[string]); Code = $null; Stage = 'Installer'; Final = $word -in 'SUCCESS', 'FAILED'; Tested = $word -in 'SUCCESS', 'FAILED' -and $events.Count -gt 0
+        From = $(if ($events.Count) { $events[0].Time } else { $null }); To = $(if ($events.Count) { $events[$events.Count - 1].Time } else { $null }) }
+    $v.Why.Add("MSI line-of-business app. Windows installs it, not the Intune Management Extension. State in the registry: $(if ($m) { $m.StatusText } else { 'not in the registry any more' }).")
+    $policy = [pscustomobject]@{ Id = $ProductCode; Name = $shown; Source = 'MSI line-of-business'; InstallCommandLine = ''; SetUpFilePath = '' }
+    $state = [pscustomobject]@{ Id = $ProductCode; Name = $shown; Policy = $policy; Evidence = @(); Attempts = @(); Timeline = @(); Detection = $null }
+    $ev = @(foreach ($e in $events) { [pscustomobject]@{ Time = $e.Time; Log = 'Device Management (Admin)'; Id = $e.Id; Level = $(if ($e.Status -eq 'FAILED') { 'Error' } else { 'Information' }); Provider = 'DeviceManagement-Enterprise-Diagnostics-Provider'; Data = @(); Message = "$($e.Text)$(if ($e.Code) { " ($((Get-ErrorInfo $e.Code).Display))" })"; Related = $true; Block = $false } })
+    $an = [pscustomobject]@{ State = $state; Verdict = $v; Live = $true; IsAdmin = (Test-Admin); Rules = @(); ScriptRun = $null; PackageLogs = @(); Events = $ev; EventsNotReadable = @(); EventsNotThere = @(); Registry = @(); Installed = @(); Coverage = @(); Related = @(); Web = $null; Ai = $null; Known = $null; Saved = ''; Changes = $null; ChangeLink = ''; Suspect = $null
+        Period = [pscustomobject]@{ From = $v.From; To = $v.To; EventFrom = $v.From; EventTo = $v.To }; Places = @(); NotChecked = $notChecked; LogPath = ''; Installer = $script:InstallerInfo['MSI']; Solution = $null; Check = $null }
+    $codes = [System.Collections.Generic.List[object]]::new()
+    $log = if ($fail) { "$($fail.LogFile)" } else { '' }
+    if ($log -and (Test-Path -LiteralPath $log)) {
+        $find = Invoke-Source $an 'MSI log' { $text = Read-SharedText $log 8MB; [pscustomobject]@{ F = (Get-MsiFinding $text); Text = $text } }
+        if ($find) {
+            $f = $find.F; $fi = Get-Item -LiteralPath $log
+            $errs = @($find.Text -split "`r?`n" | Where-Object { $_ -match '(?i)\b(error|failed|failure|exception|denied|fatal)\b|return value 3' -and $_ -notmatch '(?i)\b(0 errors?|no errors?)\b' }).Count
+            $an.PackageLogs = @([pscustomobject]@{ File = $fi.FullName; Name = $fi.Name; Time = $fi.LastWriteTime; InWindow = $true; Kind = $f.Kind; Code = $f.Code; ExitCode = $f.ExitCode; Lines = $f.Lines.ToArray(); Files = @(); LineCount = ([regex]::Matches($find.Text, "`n").Count + 1); ErrorCount = $errs; Installer = $f.Installer; Detail = $f.Detail; Phase = $f.Phase; Command = ''; Action = $f.Action; CustomAction = $f.CustomAction })
+            if ($f.Detail) { $v.Why.Add("MSI log: $($f.Detail)") }
+            if ($f.Code) { $codes.Add((Get-MsiMessageInfo $f.Code)) }
+        }
+    }
+    elseif ($log) { $an.NotChecked += New-NotChecked 'MSI log' "The event names $log, but the file is not there any more or not readable." }
+    elseif ($bad) { $an.NotChecked += New-NotChecked 'MSI log' 'No event names an MSI log. Windows writes one for line-of-business apps only when logging is switched on.' }
+    $code = if ($fail -and $fail.Code) { $fail.Code } elseif ($lastErr) { $lastErr }
+    if ($code) { $codes.Add((Get-ErrorInfo $code)) }
+    if ($codes.Count) { $v.Code = $codes[0]; foreach ($c in $codes) { foreach ($x in @($c.Fix)) { if ($x -and -not $v.Fix.Contains($x)) { $v.Fix.Add($x) } } } }
+    $v.Headline = if ($word -eq 'FAILED') { $(if ($v.Code) { "$($v.Code.Display): $($v.Code.Title)" } else { 'The MSI installation failed' }) } elseif ($word -eq 'SUCCESS') { 'App was installed' } else { 'Windows is still working on the MSI' }
+    if ($OnStep) { $an.Solution = Get-Solution $an; & $OnStep 'Logs' $an }
+    if ($word -eq 'FAILED' -and -not $NoWeb -and $codes.Count) { $an.Web = Invoke-Source $an 'Article search' { Find-Article $codes.ToArray() -Installer 'Windows Installer (MSI)' } }
+    if ($OnStep) { $an.Solution = Get-Solution $an; & $OnStep 'Articles' $an }
+    if ($word -eq 'FAILED' -and $Ai -ne 'Off') { $an.Ai = Invoke-Source $an 'AI' { Get-AiAnswer $an -NoBrowser } }
+    $an.Solution = Get-Solution $an
     return $an
 }
 
@@ -256,11 +386,11 @@ function Write-LobResult {
         # Without a registry entry (app was removed) the last event decides.
         $word = if ($bad) { 'FAILED' } elseif ($m.Status -eq 70) { 'SUCCESS' } elseif (-not $m.Status -and $events.Count) { $events[$events.Count - 1].Status } else { 'IN PROGRESS' }
         $c = $script:StatusColor[$word]; if (-not $c) { $c = 'Yellow' }
-        Write-Host ''; Write-Host ('=' * 78) -ForegroundColor $c; Write-Host "  $word  -  $($m.Name) $($m.Version)" -ForegroundColor $c; Write-Host ('=' * 78) -ForegroundColor $c
+        Write-Host ''; Write-ToolName; Write-Host ('=' * 78) -ForegroundColor $c; Write-Host "  $word  -  $($m.Name) $($m.Version)" -ForegroundColor $c; Write-Host ('=' * 78) -ForegroundColor $c
         Write-Host '  MSI line-of-business app. Windows installs it, not the Intune Management Extension.'; Write-Host "  State in the registry: $($m.StatusText)"; Write-Host "  Product code: $($m.ProductCode)" -ForegroundColor DarkGray
         if ($events.Count) { Write-Host ''; Write-Host '  FROM THE EVENT VIEWER (DEVICE MANAGEMENT)' -ForegroundColor Cyan; foreach ($e in ($events | Select-Object -Last 12)) { Write-Host "  $($e.Time.ToString('MM-dd HH:mm:ss'))  event $($e.Id)  $($e.Text)$(if ($e.Code) { " ($((Get-ErrorInfo $e.Code).Display))" })" -ForegroundColor $script:StatusColor[$e.Status] } }
         if (-not $bad) { continue }
-        $codes = New-Object System.Collections.Generic.List[object]
+        $codes = [System.Collections.Generic.List[object]]::new()
         $log = if ($fail) { $fail.LogFile } else { '' }
         if ($log -and (Test-Path -LiteralPath $log)) {
             $f = Get-MsiFinding (Read-SharedText $log 8MB)
@@ -289,13 +419,41 @@ function Get-WritableFolder {
     return $env:TEMP
 }
 
+function Open-ToolDatabase {
+    # Database of this computer in the tool folder. Write-protected or owned by an administrator: an own one in the profile.
+    param([bool]$Fixed)
+    if (-not $DatabasePath) { $script:DatabasePath = Join-Path $PSScriptRoot "Database\$env:COMPUTERNAME.db" }
+    $db = Initialize-Database $script:DatabasePath $RedactWord
+    if (-not $db.Ok -and -not $Fixed) { $script:DatabasePath = Join-Path $env:LOCALAPPDATA "IntuneAppWatch\Database\$env:COMPUTERNAME.db"; $db = Initialize-Database $script:DatabasePath $RedactWord }
+    return $db
+}
+
+function Open-ChangeFolder {
+    # Folder for the lists of changes. Returns a text when the changes cannot be noted on this device.
+    $script:ChangePath = if ($NoChanges) { '' } else { Join-Path (Get-WritableFolder 'Changes') $env:COMPUTERNAME }
+    if ($script:ChangePath -and -not (Test-Path -LiteralPath $script:ChangePath)) { [void](New-Item -ItemType Directory -Path $script:ChangePath -Force) }
+    if ($script:ChangePath -and -not $Once) {
+        # A strict App Control policy can block this part. Everything else works without it.
+        try { Import-ChangeSource } catch { $script:ChangePath = ''; return "The changes of installations cannot be noted on this device: $($_.Exception.GetBaseException().Message)" }
+    }
+}
+
+function Save-AppReport {
+    # Writes the report of one analysis, and the list of changes next to it. Returns the path.
+    param($Analysis, [string]$Folder)
+    if (-not (Test-Path -LiteralPath $Folder)) { [void](New-Item -ItemType Directory -Path $Folder -Force) }
+    $safe = ($Analysis.State.Name -replace '[^\w\.\-]+', '_').Trim('_'); $safe = $safe.Substring(0, [math]::Min(60, $safe.Length))
+    if ($Analysis.Changes) { try { $Analysis.ChangeLink = Split-Path (Save-ChangeReport $Analysis.Changes $Folder) -Leaf } catch { Write-Verbose $_.Exception.Message } }
+    return New-HtmlReport $Analysis (Join-Path $Folder "$safe`_$((Get-Date).ToString('yyyyMMdd-HHmmss')).html")
+}
+
 function Wait-Key {
-    # Waits for the next poll. Returns B, Q, N, R, F, L or C when pressed.
+    # Waits for the next poll. Returns B, Q, N, R, F, L, C or Y when pressed.
     param([int]$Seconds)
-    $end = (Get-Date).AddSeconds($Seconds)
+    Set-WindowTitle; $end = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $end) {
         if ($PickFile -and (Test-Path -LiteralPath $PickFile)) { return 'B' }
-        try { if ([Console]::KeyAvailable) { $k = [Console]::ReadKey($true).Key.ToString(); if ($k -eq 'Escape') { $k = 'B' }; if ($k -in 'B', 'Q', 'N', 'R', 'F', 'L', 'C') { return $k } } } catch { Write-Verbose 'No keyboard available.' }
+        try { if ([Console]::KeyAvailable) { $k = [Console]::ReadKey($true).Key.ToString(); if ($k -eq 'Escape') { $k = 'B' }; if ($k -in 'B', 'Q', 'N', 'R', 'F', 'L', 'C', 'Y') { return $k } } } catch { Write-Verbose 'No keyboard available.' }
         Start-Sleep -Milliseconds 200
     }
     return ''
@@ -308,18 +466,23 @@ function Start-Watch {
     $found = @(Find-App $Name $session.Policies)
     $code = if ($Name -match '^\{[0-9a-fA-F-]{36}\}$') { $Name } else { '' }
     if (-not $found.Count -and $session.Live -and (Write-LobResult $(if (-not $code) { $Name }) $code)) { if ($Once) { return 'Q' }; if ($View -ne 'App') { [void](Read-Host "`n  Enter = back to the list") }; return 'B' }
-    if (-not $found.Count) {
+    $near = if (-not $found.Count) { @(Find-SimilarApp $Name $session.Policies) } else { @() }; $policy = $null
+    if ($found.Count) { $policy = Select-Policy $found $Ask $Name; if (-not $policy) { return 'B' } }
+    elseif ($Once) {
         Write-Host ''; Write-Host "  No app like '$Name' in the Intune logs of this device ($($session.Policies.Count) apps known)." -ForegroundColor Yellow
-        if ($Once) { Write-Wrapped 'Check the assignment, sync the device, or use a longer -LookbackDays.'; return 'Q' }
-        Write-Wrapped "Waiting until Intune sends it. Check the assignment and sync the device. $back  [Q] quit" '  ' '' 'Gray'
-        while (-not $found.Count) { $k = Wait-Key $PollSeconds; if ($k -eq 'Q') { return 'Q' }; if ($k -in 'B', 'N') { return 'B' }; [void](Update-LiveList $Live); $found = @(Find-App $Name $session.Policies) }
+        if ($near.Count) { Write-Host '  Similar apps:'; foreach ($x in ($near | Select-Object -First 10)) { Write-Host "    $($x.Name)" } } else { Write-Wrapped 'Check the assignment, sync the device, or use a longer -LookbackDays.' }
+        return 'Q'
     }
-    $policy = Select-Policy $found $Ask
+    elseif ($near.Count -and $Ask) { $policy = Select-Policy $near $true $Name -Similar }
+    if (-not $policy) {
+        $key = Wait-App $Live $Name $back; if ($key -in 'B', 'Q') { return $key }
+        $policy = @(Find-App $key $session.Policies)[0]; if (-not $policy) { return (Start-Watch $Live $key $false) }
+    }
     $state = Get-AppState $session "$($policy.Id)"; $myKey = $state.Id.ToLowerInvariant()
     foreach ($x in $state.Timeline) { $x.Shown = $false }
     Write-Host ''; Write-Host "  App:        $($state.Name)" -ForegroundColor White
     Write-Host "  App ID:     $($state.Id)" -ForegroundColor DarkGray
-    Write-Host "  Assignment: $($script:IntentNames[$state.Intent])" -ForegroundColor DarkGray
+    Write-Host "  Assignment: $(Get-IntentText $state.Policy)" -ForegroundColor DarkGray
     if ($session.LastCheckin) { Write-Host "  Last app check-in of Intune: $($session.LastCheckin.ToString('yyyy-MM-dd HH:mm:ss'))" -ForegroundColor DarkGray }
     Write-Host ''; Write-Story $state 15
     $done = ''; $pending = ''; $first = $true; $lastResult = $null; $lastFile = ''; $noted = $false
@@ -332,10 +495,7 @@ function Start-Watch {
             $an = Invoke-Analysis $session $state $verdict
             $file = $null
             if ($verdict.Final -or $Once) {
-                if (-not (Test-Path -LiteralPath $ReportPath)) { [void](New-Item -ItemType Directory -Path $ReportPath -Force) }
-                $safe = ($state.Name -replace '[^\w\.\-]+', '_').Trim('_'); $safe = $safe.Substring(0, [math]::Min(60, $safe.Length))
-                if ($an.Changes) { try { $an.ChangeLink = Split-Path (Save-ChangeReport $an.Changes $ReportPath) -Leaf } catch { Write-Verbose $_.Exception.Message } }
-                try { $file = New-HtmlReport $an (Join-Path $ReportPath "$safe`_$((Get-Date).ToString('yyyyMMdd-HHmmss')).html") }
+                try { $file = Save-AppReport $an $ReportPath }
                 catch { $file = $null; Write-Wrapped "The report could not be saved: $($_.Exception.GetBaseException().Message)" '  ' '' 'Yellow' }
             }
             Write-Verdict $an $file; $done = $sig; $noted = [bool]$an.Changes
@@ -359,7 +519,7 @@ function Start-Watch {
             elseif (Set-IssueNote $lastResult (Read-Host '  How did you fix it? (one line, Enter = cancel)')) { Write-Host '  Note saved.' -ForegroundColor Green }
             else { Write-Host '  Nothing saved. There is no saved error for this app, or the note was empty.' -ForegroundColor Yellow }
         }
-        $news = @(Update-LiveList $Live); Update-Recorder $Live
+        $news = @(Update-LiveList $Live); Update-Recorder $Live; Send-Notice $Live
         # The list of changes is ready about a minute after the installation. Shown as soon as it is there.
         if (-not $noted -and $lastResult -and $state.Attempts.Count -and $script:ChangePath -and $session.Live) {
             $rec = Find-ChangeRecord $script:ChangePath $myKey $state.Attempts[$state.Attempts.Count - 1].Start
@@ -381,11 +541,14 @@ function Invoke-ChangeKey {
     param($Live, [string]$Text)
     if (-not $script:ChangePath) { Write-Host '  Switched off with -NoChanges.' -ForegroundColor Yellow; return }
     $id = if ($Live.Rows[$Text]) { $Text } else { '' }; $rec = $null
-    if (-not $id) { $f = @(Find-App $Text $Live.Session.Policies); if ($f.Count) { $id = "$((Select-Policy $f $true).Id)".ToLowerInvariant() } }
+    if (-not $id) { $f = @(Find-App $Text $Live.Session.Policies); if ($f.Count) { $one = Select-Policy $f $true $Text; if (-not $one) { return }; $id = "$($one.Id)".ToLowerInvariant() } }
     if (-not $id) {
         # MSI apps and setups that were started by hand are found by the name in the saved lists.
         $t = Get-NameToken $Text; $h = Get-ChangeHead $script:ChangePath | Where-Object { (Get-TokenScore $t $_.Name) -ge 0.6 } | Sort-Object Start -Descending | Select-Object -First 1
-        if ($h) { $rec = Read-ChangeRecord $h.File } else { Write-Host "  No app like '$Text' found." -ForegroundColor Yellow; return }
+        $near = if (-not $h) { @(Find-SimilarApp $Text $Live.Session.Policies) }
+        if ($h) { $rec = Read-ChangeRecord $h.File }
+        elseif ($near) { $one = Select-Policy $near $true $Text -Similar; if (-not $one) { return }; $id = "$($one.Id)".ToLowerInvariant() }
+        else { Write-Host "  No app like '$Text' found." -ForegroundColor Yellow; return }
     }
     [void](Show-ChangeReport $Live $id $script:ChangePath $ReportPath $rec)
 }
@@ -401,17 +564,15 @@ function Invoke-OwnKey {
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 if (-not $ReportPath) { $ReportPath = Get-WritableFolder 'Reports' }
-Write-Host ''; Write-Host '  Intune App Watch' -ForegroundColor White
-if (-not $NoDatabase) {
-    if (-not $DatabasePath) { $DatabasePath = Join-Path $PSScriptRoot "Database\$env:COMPUTERNAME.db" }
-    $ownPath = Join-Path $env:LOCALAPPDATA "IntuneAppWatch\Database\$env:COMPUTERNAME.db"
-    $db = Initialize-Database $DatabasePath $RedactWord
-    # Write-protected tool folder or a database that belongs to an administrator: use an own one in the profile.
-    if (-not $db.Ok -and -not $PSBoundParameters.ContainsKey('DatabasePath')) { $DatabasePath = $ownPath; $db = Initialize-Database $DatabasePath $RedactWord }
+Write-Host ''; Write-ToolName
+if (-not $NoDatabase -and $View -ne 'Window') {
+    $db = Open-ToolDatabase $PSBoundParameters.ContainsKey('DatabasePath')
     if (-not $db.Ok) { Write-Wrapped "The database cannot be used, results are not saved: $($db.Problem)" '  ' '' 'Yellow' }
-    elseif ($db.Created) { Write-Wrapped "New database for this computer: $DatabasePath" '  ' '' 'Green' }
+    elseif ($db.Created) { Write-Wrapped "New database for this computer: $script:DatabasePath" '  ' '' 'Green' }
 }
 if ($ShowDatabase) { Write-DatabaseList $AppName; Write-Host ''; return }
+if ($SelfCheck) { Write-SelfCheck (Get-SelfCheck $LogPath $PSScriptRoot -NoInternet:$NoWeb); Write-Host ''; return }
+if ($View -eq 'Window') { Show-ToolWindow $PSCommandPath $PSBoundParameters $AppName; return }
 if (-not (Test-Path -LiteralPath $LogPath)) { Write-Host "  Log folder not found: $LogPath" -ForegroundColor Red; Write-Host '  Is the Intune Management Extension installed on this device?'; exit 2 }
 if ($LogPath.TrimEnd('\') -eq $script:DefaultLogPath -and -not (Test-Admin)) { Write-Wrapped 'Running without administrator rights. The log analysis works as usual. Only the Intune status in the registry is missing. The report names every event log that could not be read.' '  ' '' 'Yellow' }
 
@@ -426,12 +587,8 @@ if ($View -eq 'Both') {
 }
 Set-WindowTitle $(if ($View -eq 'App') { 'Intune App Watch - one app' } else { 'Intune App Watch - live list' })
 
-$script:ChangePath = if ($NoChanges) { '' } else { Join-Path (Get-WritableFolder 'Changes') $env:COMPUTERNAME }
-if ($script:ChangePath -and -not (Test-Path -LiteralPath $script:ChangePath)) { [void](New-Item -ItemType Directory -Path $script:ChangePath -Force) }
-if ($script:ChangePath -and -not $Once) {
-    # A strict App Control policy can block this part. Everything else works without it.
-    try { Import-ChangeSource } catch { $script:ChangePath = ''; Write-Wrapped "The changes of installations cannot be noted on this device: $($_.Exception.GetBaseException().Message)" '  ' '' 'Yellow' }
-}
+$problem = Open-ChangeFolder
+if ($problem) { Write-Wrapped $problem '  ' '' 'Yellow' }
 # Only one window records: the live list, or the analysis window when it is alone.
 if ($script:ChangePath -and -not $Once -and -not $PickFile -and $LogPath.TrimEnd('\') -eq $script:DefaultLogPath) {
     Write-Host ''; Write-Host '  Getting ready to note all changes of the next installations...' -ForegroundColor DarkGray
@@ -440,6 +597,8 @@ if ($script:ChangePath -and -not $Once -and -not $PickFile -and $LogPath.TrimEnd
 
 Write-Host ''; Write-Host '  Reading logs...' -ForegroundColor DarkGray
 $live = New-LiveList (New-Session $LogPath $LookbackDays) $LookbackDays
+# The second window does not report the same result again.
+if ($live.Session.Live -and -not $Once -and -not $PickFile) { $script:NoticeFrom = Get-Date }
 
 if ($View -eq 'App') {
     $next = 'B'
@@ -454,6 +613,7 @@ if ($View -eq 'App') {
         elseif ($name) { [void](Update-LiveList $live); $next = Start-Watch $live $name (-not $Once); if ($Once) { break } }
         $AppName = Receive-Pick $PickFile
     }
+    Hide-Notice -Now
     return
 }
 
@@ -479,46 +639,47 @@ while ($next -ne 'Q') {
         default { $next = Start-Watch $live $pick.Value ($pick.Kind -eq 'Name') }
     }
 }
+Hide-Notice -Now
 if ($ownPick) { Remove-Item -LiteralPath $ownPick -Force -ErrorAction SilentlyContinue }
 
 # SIG # Begin signature block
-# MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAc6R/p4Pw4ZMTQ
-# oMxIAjbOL6zZFBjDKQgwwWmt9U2dt6CCBBAwggQMMIICdKADAgECAggIKauryask
-# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
-# JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
-# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
-# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
-# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
-# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
-# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
-# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
-# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
-# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
-# BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
-# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
-# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
-# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
-# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
-# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
-# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
-# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
-# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
-# BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
-# AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCA3Io0xOEhs9z7lGIzO8GvJBX8zen4ODIbSNHHJUIxMjTANBgkqhkiG9w0BAQEF
-# AASCAYC1ZPs6dl2eOSg/BnJjVwdxSLoPvrSgi3y5w1rbM4RjQH+/AqS3l1Aw5jpf
-# pWf180nWHqIAEbKzezmQRKNsb+1M+U7ovmcCqYbmpvdBEw2zh/DT2rEE8hG0Gohg
-# 31nZHwi0GhrOLMFQUSc/GM8SP3cFoXh7Vq3K5xEH2tBW7L00chRaUD0onsJz7JMe
-# FPTS0m18S4o7duhgB72/3Xcirz2h/dKjI6Ha+WmVIirHjTyhCD8k7epg8nwurzSD
-# SFbdLWOEOyglwvUQ63cKdO7eT5bXG5YHIf7lCQ0tHNrqTNtdaamK/pTcEZWAezL/
-# CV2i9KWDcndPsoW5W73QA/1NhRJPDapp6QIxKYwEUj3ufdr1ScC1banh/Ne3usgB
-# wHF5ucq2DCPRvjSF/iZ7+Lwb5WSSPUJl/DfqZAhW8d1fOPCvhguH91c41SbiVHCt
-# Cc7F+g45g7e9mYyZoUk8xLVlYaYKt3PzR7IcDItpYxTc66XXnZ2zwdLkylunaXJB
-# mQDpIWk=
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAzbbtyNHH4XB4x
+# q+PxBJMX+K81nYAMeO6D5rrAX7zcVKCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
+# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
+# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
+# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
+# MSIEIDXXH48b8g93pSXmeJwNkAti1jQjprL1tMcU6Z6VUdU6MA0GCSqGSIb3DQEB
+# AQUABIIBgFuqX3OkZjVP4zFreSvo1GpRwCvhFAfOaigF+MFjuHoDHov5VFsYB8cs
+# 4i/YhQlB186WN+ZSAjDBveg/niDaw+iAn7y8WFuxBmEiLDEdE9wrjM0XhAAZBNh3
+# 6c3ejCveNsSgXNOFRkenZzT2A9YB+HtRieb+BvPPJI6MpGbTs8BadxnSFjplVfeV
+# jcxsiUw9ulLwdrdoJDe2D7kulVo3zk/oLzwDqPxM1iF8lK/VB48XlggzaKI+H0C5
+# Ele5Ofx3rEeDhoYbXy7pNWhUhfUtyJMgx6PdIDEmTYpJUxmuVD1N/1if9++XzMfY
+# rBR/9uhW1aS9nc1hH4qkgV21/hg9Fx7SS9pFa+dxZbls8llAXEizMwOfaoOnchRT
+# HhQAGyWT8x7xOp8hSx5g7lWZbB2Gj/9xh+jXq0pUf/f/4aDx5DXE+/MilL3B2fC+
+# df4MB71MPGuqlIwipp6YPI4HU8Njq43shq5Uz1L2e5NBf2KvFRtrIHDQmupr797X
+# 3oxzx8joXQ==
 # SIG # End signature block
