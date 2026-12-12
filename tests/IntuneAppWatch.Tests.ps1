@@ -6,6 +6,7 @@ BeforeAll {
     . (Join-Path $PSScriptRoot 'Fixtures.ps1')
     # The tests never touch the Copilot settings of the user.
     function Get-CopilotFolder { Join-Path $TestDrive 'copilot-profile' }
+    function Get-LocalAiFile { Join-Path $TestDrive 'ai-profile\localai.json' }
     function Get-Result {
         # Full path of a copied log folder: load, replay, verdict.
         param([string]$Folder, [string]$Name = 'contoso', [datetime]$Now = '2026-12-10 12:00:00')
@@ -240,6 +241,67 @@ Describe 'AI fallback' {
     }
     It 'refuses a model that is not on this device: <U>' -ForEach @(@{ U = 'https://api.example.com' }, @{ U = 'http://10.0.0.5:11434' }, @{ U = 'http://localhost.example.com' }) { { Find-LocalAi $U '' } | Should -Throw '*this device*' }
     It 'skips cloud and embedding models' { Select-ChatModel @('nomic-embed-text', 'gpt-oss:120b-cloud', 'phi4-mini:latest') '' | Should -Be 'phi4-mini:latest'; Select-ChatModel @('gpt-oss:120b-cloud') '' | Should -BeNullOrEmpty }
+}
+
+Describe 'Local AI setup' {
+    BeforeAll {
+        $script:Catalog = '[{"alias":"phi-4-mini","name":"Phi-4-mini-instruct-generic-cpu","fileSizeMb":4915,"license":"MIT"},{"alias":"phi-4-mini","name":"Phi-4-mini-instruct-generic-gpu","fileSizeMb":3809,"license":"MIT"},{"alias":"qwen2.5-1.5b","name":"q15","fileSizeMb":1822,"license":"apache-2.0"},{"alias":"other","name":"o","fileSizeMb":1}]'
+        function Set-Pc { param($Memory, $Free = 100) $script:pc = [pscustomobject]@{ Memory = $Memory; Free = $Free; Drive = 'C:\' } }
+    }
+    BeforeEach {
+        Remove-Item (Get-LocalAiFile) -ErrorAction SilentlyContinue; Set-Pc 16
+        $script:have = $true; $script:ran = @(); $script:code = 0; $script:answers = @{}; $script:loaded = '[]'; $script:cached = '[]'; $script:asked = @()
+        Mock Find-Foundry { if ($script:have) { 'C:\x\foundry.exe' } else { '' } }
+        Mock Get-Hardware { $script:pc }; Mock Get-FoundryUrl { 'http://127.0.0.1:5272' }; Mock Get-Process { }
+        Mock Invoke-Tool { $script:ran += $Arguments; $script:loaded = $script:cached; '' }
+        Mock Invoke-Console { $script:ran += "$Arguments"; if ("$Arguments" -match '^install') { $script:have = $true } elseif ($script:code -eq 0) { $script:cached = '["Phi-4-mini-instruct-generic-cpu","whisper-tiny"]' }; $script:code }
+        Mock Read-Host { $script:asked += "$Prompt"; foreach ($k in $script:answers.Keys) { if ("$Prompt" -like "*$k*") { return $script:answers[$k] } }; '' }
+        Mock Invoke-LocalApi {
+            if ($Url -like '*/foundry/list') { return $script:Catalog }; if ($Url -like '*/openai/loadedmodels') { return $script:loaded }; if ($Url -like '*/openai/models') { return $script:cached }
+            if ($Url -like '*/v1/chat/completions') { $script:body = $Body; return '{"choices":[{"message":{"content":"READY"}}]}' }; throw 'Status 404'
+        }
+    }
+    It 'installs nothing without a yes' { $script:have = $false; Connect-LocalAi | Should -BeFalse; "$asked" | Should -Match 'Install Microsoft Foundry Local now'; $ran.Count | Should -Be 0; Get-LocalAiModel | Should -Be '' }
+    It 'installs, downloads, loads and tests the model, and remembers only its name' {
+        $script:have = $false; $script:answers = @{ 'Install Microsoft' = 'y'; 'Number' = '1' }
+        Connect-LocalAi | Should -BeTrue
+        $ran[0] | Should -Be 'install --id Microsoft.FoundryLocal --exact --source winget'; $ran[1] | Should -Be 'model download phi-4-mini'; $ran[2] | Should -Be 'model load Phi-4-mini-instruct-generic-cpu'
+        (ConvertFrom-Json $body).model | Should -Be 'Phi-4-mini-instruct-generic-cpu'; [IO.File]::ReadAllText((Get-LocalAiFile)) | Should -Be '{"Model":"phi-4-mini"}'
+        (Get-LocalAiState).Ready | Should -BeTrue
+    }
+    It 'says when winget is missing or the installation is blocked' { $script:have = $false; $script:answers = @{ 'Install Microsoft' = 'y' }; Mock Get-Command { }; Connect-LocalAi | Should -BeFalse; $ran.Count | Should -Be 0; Mock Get-Command { [pscustomobject]@{ Source = 'C:\x\winget.exe' } }; Mock Invoke-Console { -1978335212 }; Connect-LocalAi | Should -BeFalse }
+    It 'downloads nothing when no model is chosen: <A>' -ForEach @(@{ A = '' }, @{ A = '9' }, @{ A = 'x' }, @{ A = '0' }) { $script:answers = @{ 'Number' = $A }; Connect-LocalAi | Should -BeFalse; $ran.Count | Should -Be 0 }
+    It 'is not on when the download or the test fails' {
+        $script:answers = @{ 'Number' = '1' }; $script:code = 1; Connect-LocalAi | Should -BeFalse; Get-LocalAiModel | Should -Be ''
+        $script:code = 0; Mock Invoke-LocalQuestion { [pscustomobject]@{ Engine = ''; Model = ''; Answer = ''; Problem = 'too slow' } }; Connect-LocalAi | Should -BeFalse; Get-LocalAiModel | Should -Be ''
+    }
+    It 'asks again when the drive is nearly full' { Set-Pc 16 5; $script:answers = @{ 'Number' = '1' }; Connect-LocalAi | Should -BeFalse; "$asked" | Should -Match 'Continue\?'; $ran.Count | Should -Be 0 }
+    It 'advises the model that fits <M> GB memory' -ForEach @(@{ M = 32; R = 'phi-4-mini' }, @{ M = 8; R = 'qwen2.5-1.5b' }, @{ M = 2; R = 'qwen2.5-1.5b' }, @{ M = 0; R = 'phi-4-mini' }) {
+        Set-Pc $M; $o = @(Get-ModelOffer 'http://127.0.0.1:5272' $pc); $o.Name | Should -Be @('phi-4-mini', 'qwen2.5-1.5b'); @($o | Where-Object { $_.Advice }).Name | Should -Be $R
+        Get-SizeText $o[0] | Should -Be '3.7 to 4.8 GB, depends on the hardware'; Get-SizeText $o[1] | Should -Be '1.8 GB'; $o[0].License | Should -Be 'MIT'
+    }
+    It 'offers the known names without a size when the list is not readable' { Mock Invoke-LocalApi { throw 'x' }; $o = @(Get-ModelOffer 'http://127.0.0.1:5272' $pc); $o.Count | Should -Be 3; Get-SizeText $o[0] | Should -Be 'size not known' }
+    It 'uses the model in memory without loading another one' { $script:loaded = '["qwen2.5-1.5b-instruct-generic-cpu"]'; (Find-LocalAi '' '').Model | Should -Be 'qwen2.5-1.5b-instruct-generic-cpu'; $ran.Count | Should -Be 0 }
+    It 'prefers the model that was set up here' { Set-LocalAiModel 'qwen2.5-1.5b'; $script:cached = '["Phi-4-mini-instruct-generic-cpu","qwen2.5-1.5b-instruct-generic-cpu"]'; $f = Find-LocalAi '' ''; $f.Model | Should -Be 'qwen2.5-1.5b-instruct-generic-cpu'; $f.Url | Should -Be 'http://127.0.0.1:5272/v1/chat/completions' }
+    It 'still works when the server does not list its models' { Set-LocalAiModel 'phi-4-mini'; (Find-LocalAi '' '').Model | Should -Be 'phi-4-mini'; "$ran" | Should -Be 'model load phi-4-mini' }
+    It 'finds nothing when no model was downloaded' { Find-LocalAi '' '' | Should -BeNullOrEmpty; $ran.Count | Should -Be 0 }
+    It 'ignores a saved name that is not a model name' { Set-LocalAiModel 'x" & calc'; Get-LocalAiModel | Should -Be '' }
+    It 'shows both choices in the menu, and starts nothing by itself' {
+        $script:have = $false; Mock Write-Host { $script:text += "$Object`n" }; $script:text = ''; Mock Connect-LocalAi { $script:went = 'local' }; Mock Show-CopilotMenu { $script:went = 'copilot' }; $script:went = ''
+        Set-CopilotSetting $false ''; Show-AiMenu ''; $text | Should -Match '1 = Local AI: not installed'; $text | Should -Match '2 = Copilot: not signed in'; $went | Should -Be ''; $ran.Count | Should -Be 0
+        $script:answers = @{ 'Number' = '1' }; Show-AiMenu ''; $went | Should -Be 'local'; $script:answers = @{ 'Number' = '2' }; Show-AiMenu ''; $went | Should -Be 'copilot'
+    }
+    It 'key C offers the setup, then explains the error with the local model' {
+        $d = Join-Path $TestDrive 'lai'; [void](New-FakeLog $d ($Begin + $Run + '[Win32App] lpExitCode 48213' + $Failed)); $cr = Get-Result $d; Set-CopilotSetting $false ''; $Ai = 'Off'; $an = Invoke-Analysis $cr.Session $cr.State (Get-Verdict $cr.State '2026-12-10 12:00:00')
+        $Ai = 'Auto'; $script:have = $false; Invoke-AiKey $an ''; $an.Ai | Should -BeNullOrEmpty; $ran.Count | Should -Be 0
+        $script:answers = @{ 'Install Microsoft' = 'y'; 'Number' = '1' }; Invoke-AiKey $an ''
+        $an.Ai.Used | Should -BeTrue; $an.Ai.Cloud | Should -BeFalse; $an.Ai.Answer | Should -Match 'READY'; $body | Should -Match '48213'; $body | Should -Not -Match 'Contoso Reader'
+    }
+}
+
+Describe 'Finding the Foundry program' {
+    It 'does not start a program that is not signed by Microsoft' { $d = Join-Path $TestDrive 'fpath'; [void](New-Item -ItemType Directory $d -Force); [IO.File]::WriteAllText("$d\foundry.exe", 'x'); Mock Get-ProgramFolder { $d }; Find-Foundry | Should -Not -Be "$d\foundry.exe" }
+    It 'sees a closed port' { Test-LocalPort 'http://127.0.0.1:9' | Should -BeFalse }
 }
 
 Describe 'Copilot (optional)' {
@@ -706,41 +768,41 @@ Describe 'Suspected file' {
 # SIG # Begin signature block
 # MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDRK7e2S0F4g6Rv
-# Qi5tIRib0rwMPZpbqESYEnyO7gdPBKCCBBAwggQMMIICdKADAgECAggpgRmsIonq
-# FDANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTI1NjI4WhcNMzExMjEyMTI1NjI4WjApMScw
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBNOPSzUv3k5mAI
+# t+Sb6BICCeinJzB10A++UCbyfoXU1KCCBBAwggQMMIICdKADAgECAggIKauryask
+# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
+# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
 # JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDF1//uQb68/NhcpniPnsp8eVJJcmftK18l
-# UMTE4TpmkCm1vhxpqZwaAT1rIfOgKJaSqGmd1blhimS3AZ2ZrLjCV3rit33MEaJo
-# 4tC2QJE1fYW8Q/LjqkxtsdTPmNJk8dvSnigwA/dwCwgWmXoY+ffMZcV9vlR7vyzG
-# oSKuVHOur5QtwC6000lsfB4nVGMrTr5dpVHIzqQE/YUkjeWUg1DJ/ktRzNrItJXM
-# dZCuUMGGMWhXHa3AUETvQL/fCJ9wjy8Xh3DDkMuKti5OLoLHmMSJ/FDBdgSymeM/
-# CfpbuDTXcXlTO2MezqlvN1wNfpkzt1sJyRWDB7sDF9Ec2KkJzXDLlVP5UfsUwzfq
-# F3ifR2JeS4v7aYZmk8wNCOm9IF6L4H3+2B40GCtTMVqFTZ3Qf1f/cukwnO93QSQa
-# MMPwSh19CLias68VwXWKnUk4lCGq14wFzTJeF9ed7SpkqrbAm5BkDQnUfPFcfaol
-# pUDg9h62khvid22rQk8b8XJO9tK9dJkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
+# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
+# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
+# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
+# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
+# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
+# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
+# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
+# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
+# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
 # BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBALBnOpA5YEG5/5YM7VRQxDcYDB10el9c64gnmqGbbndW8jY+FVRS
-# KQ6RdBb1fspiw0L9hcOmfsJO0NXiU9bPd9DIiIZNl7/9uoEUUMJKx3p7NRSF7NKE
-# kzSw56SC9kioeYx46S9UZym+krCiiEFVFg8hl8tjln4IHVo+J/eeY8yjj284i40t
-# 2dHQNSu+EwI6nl+KwPA8HfzdvBeg+rhWVRNTgmjJyZ3GrwB6piYl4pb4tQ3TO7n/
-# MdzgMmCYbba3gzEuyeLvfIVPvgfN1ra04bwAGaElPDJ5idZaVAcTswsi7LRPDYFV
-# 8jfiIVWPQ2vltZHZbkP2ezFQYOjPUxAvlSajb6xK9Sowb4F55fosIYMw11mrFrYo
-# L8CL1XEigvpjfg12aiEJbNZGJZGrk+o5doz8gjY+RkKYuWGDhjsIthW8Lv0Dd4V1
-# FQc8t6f5xnTiDKLErOT6zoQGEZU/i1pviW1QbEjzKC3ZSW3Ls7BuqMcp3zLWFmGX
-# YL0deHrkgewN7jGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggpgRmsIonqFDANBglghkgBZQMEAgEFAKCBhDAY
+# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
+# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
+# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
+# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
+# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
+# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
+# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
+# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
+# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
+# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCD2zZKZBWzX95+98t0KfL9q5Lq8dtRCU+niy2XSQvEaEjANBgkqhkiG9w0BAQEF
-# AASCAYBDsstaUIwE/ZJT2r0b2Deh2Lvq+1B+0bt9oGafF+amW+fQUf27+XteFqxW
-# C6adX42ud1AhCu3fK0k3onD8G4ZHiNBzVt7oK2AuprOPjBFnnXRwMTBR/FJu8lqG
-# lgIl5Dr1z/pdI/UzItWecH1+W0AyDjPdDgbu2nr0bsW0IVFfnsZWgWaEmtWRN2WD
-# bI0TC/XGMunEXd8n0Yu/KQ/FWwQ934F4sT6zCYFkKXGtx4TanP4E38EMyuslG/3M
-# A13nqZUizSTsnKqi14VsXpHSm5PAEDqV2yTjHBwJtwpKZSWgOzYkWFJPFGV6LOuM
-# Op6tItrgB+ykZSi6AVLULBJIMB8g6Kh95BOK62DYsARpMitUQqEeOT6O+EV5OVQG
-# X27GdqJpXhHi92hW+y7roeq4XuuVqpG5yeTwZIbXpJ50rVEFcRAL7ykggy/Sbz4S
-# mnPcOWE0k6DWSFE085vAqqja1xdhuKASIuq6ZpKAmZdC5JJ8FqvG+pMtIaQ0Q1IE
-# VhJ6oM0=
+# BCDcM+l8LqSsvMSpoC/UGT3mfvf3fYnuX3oWDT8uZOI72TANBgkqhkiG9w0BAQEF
+# AASCAYBTA27/zi+LMO2qHLWD2mzf8K5bveVkMxH4FuON2BBpjMUmrV2D04wFMwpG
+# E2JTg6kwa6l/Rs6NOJ798g4kNs7ChcXGGU6CqUy0Fqp4y9BQiUYBEuhIZ+2gp66d
+# 2qKqH5sEyI7dEzl639E364VcV0vlPMZmZ8fLNJRiSl0Mkjo9U1lwXLhyhWHmaer7
+# eI2nr9c7J2BKDp3agFe07ZheHjZg9VgTU3E43nQBErJn8lmy+EBmkzw3KPT9JTGF
+# ITUhkejG1rGrGxexcr99Bm6rfT9bXrMR5qKakP5GCrUwakutrC3FODgysHweN4FQ
+# RmjB0Ag77fR6QkuAJ6pOOPhjXr6C6eOEdg2fZgrjiyh1ia9LmnpBLIoa828YOV3w
+# RfZUi980SID9GHA/ThVVx/5ONbNftZ+gknwsNlhpBy4DXg2LrswbjkmEhkHp3AtM
+# irIgwd50YdSHbOpkNnglYIGONa/yexm0RszWtIOqXmKUmDQ7cOzh+oGj8GeoF2v9
+# BZUghQY=
 # SIG # End signature block

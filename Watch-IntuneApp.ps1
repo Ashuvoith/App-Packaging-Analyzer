@@ -41,7 +41,7 @@ param(
     [switch]$NoWeb,
     # Also send the app name to the article search. Off by default because names can contain the company name.
     [switch]$IncludeAppName,
-    # Auto: only when no article matches. Asks Copilot if you signed in (key C in the list), otherwise a local model.
+    # Auto: only when no article matches. Asks Copilot if you signed in, otherwise the local AI. Key C in the list sets up both.
     # Always: for every failure. Local: only a model on this device, never Copilot. Off: never.
     # Copilot: without a sign-in in the tool it opens Microsoft Copilot Chat in the browser.
     [ValidateSet('Auto', 'Always', 'Copilot', 'Local', 'Off')][string]$Ai = 'Auto',
@@ -67,7 +67,7 @@ param(
     [Parameter(DontShow)][string]$PickFile
 )
 
-foreach ($part in 'Knowledge', 'LogEngine', 'Device', 'Web', 'Ai', 'Copilot', 'Database', 'Report', 'Files', 'Changes', 'Package', 'Suspect', 'Live', 'Windows') { . (Join-Path $PSScriptRoot "lib\$part.ps1") }
+foreach ($part in 'Knowledge', 'LogEngine', 'Device', 'Web', 'Ai', 'LocalAi', 'Copilot', 'Database', 'Report', 'Files', 'Changes', 'Package', 'Suspect', 'Live', 'Windows') { . (Join-Path $PSScriptRoot "lib\$part.ps1") }
 
 $script:DefaultLogPath = Join-Path $env:ProgramData 'Microsoft\IntuneManagementExtension\Logs'
 $script:WatchedLogs = 'AppWorkload', 'AppActionProcessor', 'IntuneManagementExtension'
@@ -136,17 +136,23 @@ function Get-AiAnswer {
     return (Add-AiFileNote $r)
 }
 
-function Invoke-CopilotKey {
-    # Key C in the in-depth analysis: asks Copilot about this error and adds the answer to the report.
+function Invoke-AiKey {
+    # Key C in the in-depth analysis: asks an AI about this error and adds the answer to the report.
     param($Analysis, [string]$ReportFile)
-    if (-not (Get-CopilotSetting).On) {
-        Write-Host ''; Write-Host '  Copilot is not signed in.  1 = sign in inside the tool   2 = open Copilot Chat in the browser' -ForegroundColor Cyan
-        $a = Read-Host '  Number (Enter = cancel)'
-        if ($a -eq '2') { Write-Wrapped (Invoke-CopilotFallback $Analysis (Get-RedactionList $RedactWord $Analysis.State.Name)).Problem '  ' '' 'Cyan'; return }
-        if ($a -ne '1' -or -not (Connect-Copilot $CopilotPath)) { return }
+    $words = Get-RedactionList $RedactWord $Analysis.State.Name; $local = $false
+    if ($Ai -eq 'Local' -or -not (Get-CopilotSetting).On) {
+        $s = if ($AiEndpoint) { [pscustomobject]@{ Ready = $true; Text = 'set up' } } else { Get-LocalAiState }
+        Write-Host ''; Write-Host '  Which AI should explain this error?' -ForegroundColor Cyan
+        Write-Host "  1 = Local AI: $($s.Text). $(if ($s.Ready) { 'Your logs stay on this computer.' } else { 'The tool sets it up now, free and without sign-in.' })"
+        if ($Ai -ne 'Local') { Write-Host '  2 = Copilot: sign in with a GitHub Copilot license'; Write-Host '  3 = Copilot Chat in the browser' }
+        $a = "$(Read-Host '  Number (Enter = cancel)')".Trim()
+        if ($a -eq '1') { if (-not $s.Ready -and -not (Connect-LocalAi)) { return }; $local = $true }
+        elseif ($Ai -eq 'Local') { return }
+        elseif ($a -eq '3') { Write-Wrapped (Invoke-CopilotFallback $Analysis $words).Problem '  ' '' 'Cyan'; return }
+        elseif ($a -ne '2' -or -not (Connect-Copilot $CopilotPath)) { return }
     }
-    Write-Host '  Asking Copilot...' -ForegroundColor DarkGray
-    $Analysis.Ai = Add-AiFileNote (Invoke-CopilotAnswer $Analysis (Get-RedactionList $RedactWord $Analysis.State.Name) $CopilotPath)
+    Write-Host $(if ($local) { '  Asking the local AI. An answer can take a few minutes...' } else { '  Asking Copilot...' }) -ForegroundColor DarkGray
+    $Analysis.Ai = Add-AiFileNote $(if ($local) { Invoke-AiFallback $Analysis $AiEndpoint $AiModel $words } else { Invoke-CopilotAnswer $Analysis $words $CopilotPath })
     Write-AiText $Analysis.Ai
     if ($ReportFile -and $Analysis.Ai.Used) { try { [void](New-HtmlReport $Analysis $ReportFile); Write-Host "  Added to the report: $ReportFile" -ForegroundColor Green } catch { Write-Host '  The report could not be updated.' -ForegroundColor Yellow } }
 }
@@ -337,7 +343,7 @@ function Start-Watch {
             if ($verdict.Final) { $lastResult = $an; $lastFile = $file }
             if ($file -and $OpenReport) { Start-Process explorer.exe "`"$file`"" }
             if ($Once) { return 'Q' }
-            Write-Host "  Watching for changes. $back  [R] analyse again  $(if ($state.Attempts.Count -and $session.Live -and -not $NoChanges) { '[L] everything the app changed  ' })$(if ($script:DbPath) { '[F] note how you fixed it  ' })$(if ($verdict.Status -eq 'FAILED') { '[C] ask Copilot  ' })[Q] quit" -ForegroundColor DarkGray
+            Write-Host "  Watching for changes. $back  [R] analyse again  $(if ($state.Attempts.Count -and $session.Live -and -not $NoChanges) { '[L] everything the app changed  ' })$(if ($script:DbPath) { '[F] note how you fixed it  ' })$(if ($verdict.Status -eq 'FAILED') { '[C] ask AI  ' })[Q] quit" -ForegroundColor DarkGray
         }
         elseif (-not $verdict.Final -and $sig -ne $pending) { Write-Host "  -> $($verdict.Status): $($verdict.Headline)" -ForegroundColor Cyan }
         $first = $false; $pending = $sig
@@ -346,7 +352,7 @@ function Start-Watch {
         if ($k -eq 'L') { [void](Show-ChangeReport $Live $myKey $script:ChangePath $ReportPath) }
         if ($k -eq 'C') {
             if (-not $lastResult -or $lastResult.Verdict.Status -ne 'FAILED') { Write-Host '  There is no error to ask about.' -ForegroundColor Yellow }
-            else { Invoke-CopilotKey $lastResult $lastFile }
+            else { Invoke-AiKey $lastResult $lastFile }
         }
         if ($k -eq 'F') {
             if (-not $lastResult) { Write-Host '  There is no result yet.' -ForegroundColor Yellow }
@@ -442,7 +448,7 @@ if ($View -eq 'App') {
         $name = $AppName.Trim(); $AppName = ''
         if ($name -in 'q', 'quit', 'exit') { break }
         elseif ($name -eq '?') { Write-DatabaseList '' }
-        elseif ($name -in 'c', 'copilot') { Show-CopilotMenu $CopilotPath }
+        elseif ($name -in 'c', 'ai', 'copilot') { Show-AiMenu $CopilotPath }
         elseif ($name -in 't', 'track') { Invoke-OwnKey }
         elseif ($name -match '^l\s+(\S.*)$') { [void](Update-LiveList $live); Invoke-ChangeKey $live $Matches[1] }
         elseif ($name) { [void](Update-LiveList $live); $next = Start-Watch $live $name (-not $Once); if ($Once) { break } }
@@ -464,7 +470,7 @@ while ($next -ne 'Q') {
     }
     switch ($pick.Kind) {
         'Quit' { $next = 'Q' }
-        'Copilot' { Show-CopilotMenu $CopilotPath; [void](Read-Host "`n  Enter = back to the list") }
+        'Copilot' { Show-AiMenu $CopilotPath; [void](Read-Host "`n  Enter = back to the list") }
         'Known' { Write-DatabaseList ''; if (Test-Keyboard) { [void](Read-Host "`n  Enter = back to the list") } }
         'Changes' { Invoke-ChangeKey $live $pick.Value; [void](Read-Host "`n  Enter = back to the list") }
         'Own' { Invoke-OwnKey; [void](Read-Host "`n  Enter = back to the list") }
@@ -478,41 +484,41 @@ if ($ownPick) { Remove-Item -LiteralPath $ownPick -Force -ErrorAction SilentlyCo
 # SIG # Begin signature block
 # MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDwYPB1Wp0XFLZs
-# 5x81rRun8yFMvseSwwGSyInxji6SIaCCBBAwggQMMIICdKADAgECAggpgRmsIonq
-# FDANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTI1NjI4WhcNMzExMjEyMTI1NjI4WjApMScw
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAc6R/p4Pw4ZMTQ
+# oMxIAjbOL6zZFBjDKQgwwWmt9U2dt6CCBBAwggQMMIICdKADAgECAggIKauryask
+# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
+# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
 # JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDF1//uQb68/NhcpniPnsp8eVJJcmftK18l
-# UMTE4TpmkCm1vhxpqZwaAT1rIfOgKJaSqGmd1blhimS3AZ2ZrLjCV3rit33MEaJo
-# 4tC2QJE1fYW8Q/LjqkxtsdTPmNJk8dvSnigwA/dwCwgWmXoY+ffMZcV9vlR7vyzG
-# oSKuVHOur5QtwC6000lsfB4nVGMrTr5dpVHIzqQE/YUkjeWUg1DJ/ktRzNrItJXM
-# dZCuUMGGMWhXHa3AUETvQL/fCJ9wjy8Xh3DDkMuKti5OLoLHmMSJ/FDBdgSymeM/
-# CfpbuDTXcXlTO2MezqlvN1wNfpkzt1sJyRWDB7sDF9Ec2KkJzXDLlVP5UfsUwzfq
-# F3ifR2JeS4v7aYZmk8wNCOm9IF6L4H3+2B40GCtTMVqFTZ3Qf1f/cukwnO93QSQa
-# MMPwSh19CLias68VwXWKnUk4lCGq14wFzTJeF9ed7SpkqrbAm5BkDQnUfPFcfaol
-# pUDg9h62khvid22rQk8b8XJO9tK9dJkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
+# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
+# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
+# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
+# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
+# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
+# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
+# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
+# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
+# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
 # BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBALBnOpA5YEG5/5YM7VRQxDcYDB10el9c64gnmqGbbndW8jY+FVRS
-# KQ6RdBb1fspiw0L9hcOmfsJO0NXiU9bPd9DIiIZNl7/9uoEUUMJKx3p7NRSF7NKE
-# kzSw56SC9kioeYx46S9UZym+krCiiEFVFg8hl8tjln4IHVo+J/eeY8yjj284i40t
-# 2dHQNSu+EwI6nl+KwPA8HfzdvBeg+rhWVRNTgmjJyZ3GrwB6piYl4pb4tQ3TO7n/
-# MdzgMmCYbba3gzEuyeLvfIVPvgfN1ra04bwAGaElPDJ5idZaVAcTswsi7LRPDYFV
-# 8jfiIVWPQ2vltZHZbkP2ezFQYOjPUxAvlSajb6xK9Sowb4F55fosIYMw11mrFrYo
-# L8CL1XEigvpjfg12aiEJbNZGJZGrk+o5doz8gjY+RkKYuWGDhjsIthW8Lv0Dd4V1
-# FQc8t6f5xnTiDKLErOT6zoQGEZU/i1pviW1QbEjzKC3ZSW3Ls7BuqMcp3zLWFmGX
-# YL0deHrkgewN7jGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggpgRmsIonqFDANBglghkgBZQMEAgEFAKCBhDAY
+# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
+# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
+# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
+# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
+# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
+# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
+# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
+# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
+# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
+# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCDYXzoyh7of5HNM6YkEflVyctpXvSh811d6jcuojInZTzANBgkqhkiG9w0BAQEF
-# AASCAYAIyochF/MbZ4+3JylA58aM62H5Rt7pRV6vsZoqrqZXyyWEsaG/wZGtFV6B
-# P+o5Yo7aXleQdAmtINm8t8t9UqQMsKBAGKoh0tKr+pI3tqmV4zU/T6kxJiVLWQgl
-# bKyfQSmTDUqEyQACStQZAAazyAgD+52e9+b/5EMu8x6ebMkpodSoJsM3WzKbfVh/
-# eX56VfE3WPy9OrHLxC24gUP79De3E12/k4mgTyxNxXHHyevcfa3AD9nIcgTndRr0
-# Aqgn9J61NtdQbcHW3NmihtaWEr92BSqTLKRRvg/Hscu+A93BFUb8Xa27CZ5HuXlS
-# PxI4PdcosCEvPfLoeo7Aj0eEf5oUzPjR6BbP/H3Dtul1TAMtTKem0j5CVTOjeMKj
-# vD2v7vrE82e55qltLEh7D6cG+uDLG6R5WOdmGB3cfGBcuu1qJs3odMZ6ufGDVTE3
-# 1IV4jMHukvHs4P3VrHtrMN6rCYmu7CQUC2EYY8moomi5L99vHkEZLpGUsI51Pj4N
-# rkXY5xw=
+# BCA3Io0xOEhs9z7lGIzO8GvJBX8zen4ODIbSNHHJUIxMjTANBgkqhkiG9w0BAQEF
+# AASCAYC1ZPs6dl2eOSg/BnJjVwdxSLoPvrSgi3y5w1rbM4RjQH+/AqS3l1Aw5jpf
+# pWf180nWHqIAEbKzezmQRKNsb+1M+U7ovmcCqYbmpvdBEw2zh/DT2rEE8hG0Gohg
+# 31nZHwi0GhrOLMFQUSc/GM8SP3cFoXh7Vq3K5xEH2tBW7L00chRaUD0onsJz7JMe
+# FPTS0m18S4o7duhgB72/3Xcirz2h/dKjI6Ha+WmVIirHjTyhCD8k7epg8nwurzSD
+# SFbdLWOEOyglwvUQ63cKdO7eT5bXG5YHIf7lCQ0tHNrqTNtdaamK/pTcEZWAezL/
+# CV2i9KWDcndPsoW5W73QA/1NhRJPDapp6QIxKYwEUj3ufdr1ScC1banh/Ne3usgB
+# wHF5ucq2DCPRvjSF/iZ7+Lwb5WSSPUJl/DfqZAhW8d1fOPCvhguH91c41SbiVHCt
+# Cc7F+g45g7e9mYyZoUk8xLVlYaYKt3PzR7IcDItpYxTc66XXnZ2zwdLkylunaXJB
+# mQDpIWk=
 # SIG # End signature block

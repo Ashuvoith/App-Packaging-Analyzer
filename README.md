@@ -6,7 +6,8 @@ It only reads. It never changes Intune, logs or the app.
 
 ## First time on a computer
 
-1. Download: **Code > Download ZIP**. Right-click the ZIP file, open Properties, select **Unblock**, then extract it to a local drive of the test VM, for example `C:\Tools\IntuneAppWatch`.
+1. Copy this folder to a local drive of the test VM, for example `C:\Tools\IntuneAppWatch`.
+   From GitHub: **Code > Download ZIP**. Right-click the ZIP file, open Properties, select **Unblock**, then extract it there.
 2. Double-click `Setup-IntuneAppWatch.cmd`. No administrator rights needed.
 3. Windows asks if you trust the certificate "Intune App Watch (self-signed)". Click Yes.
 
@@ -44,7 +45,7 @@ While an installer runs, you see how many files it has written so far.
 | L and a number, for example L2 | Everything this app changed on the device, with a report |
 | L | The same for the newest installation |
 | T | Track a setup that you start yourself, without Intune |
-| C | Sign in to Copilot, or sign out |
+| C | AI help: set up the local AI, or sign in to Copilot |
 | ? | All known errors |
 | Q | Quit |
 
@@ -56,7 +57,7 @@ While an installer runs, you see how many files it has written so far.
 | R | Analyse again |
 | L | Everything this app changed, with a report |
 | F | Write down how you fixed the error |
-| C | Ask Copilot about this error |
+| C | Ask an AI about this error. If none is set up, the tool offers it |
 | Q | Quit |
 
 With one window, the tool keeps watching the other apps while you look at one, and tells you when one of them changes.
@@ -148,7 +149,7 @@ Only the error code and general words are sent. An article is shown only when it
 
 ## Copilot (optional, sign in once)
 
-1. Type `C` in the list. If the GitHub Copilot CLI is missing, the tool offers to install it.
+1. Type `C` in the list, then `2`. If the GitHub Copilot CLI is missing, the tool offers to install it.
 2. Choose your account and sign in yourself, in the browser.
 3. The tool tests the connection. From now on you stay signed in on this computer.
 
@@ -159,7 +160,7 @@ The answer is added to the report. It is a suggestion and can be wrong.
 
 - A GitHub Copilot license for your account, and a policy that allows the Copilot CLI.
 - A Microsoft work account (choice 2) works only if your company connected Entra ID with GitHub Enterprise Managed Users. GitHub calls this a preview.
-- A Microsoft 365 Copilot license alone is not enough for the sign-in in the tool. Use the browser instead: press `C`, then `2`. The tool copies the prompt and opens Copilot Chat. This needs only a work account.
+- A Microsoft 365 Copilot license alone is not enough for the sign-in in the tool. Use the browser instead: press `C` in the analysis of the app, then `3`. The tool copies the prompt and opens Copilot Chat. This needs only a work account.
 
 **Your data**
 
@@ -168,18 +169,26 @@ The answer is added to the report. It is a suggestion and can be wrong.
 - The text goes to the company of the account you use. If the device belongs to another company, check that this is allowed.
 - Copilot can only answer. Files, commands and web access are switched off.
 - The sign-in belongs to one Windows user. If you start the tool with a different administrator account, sign in there too.
-- Sign out: type `C` in the list, then `S`.
+- Sign out: type `C` in the list, then `2`, then `S`.
 
-## AI on this device (optional)
+## Local AI (optional, free, no sign-in)
 
-Without Copilot, the tool asks an AI model that runs on the VM itself. No login, and no data leaves the device. Install one of these once:
+An AI model that runs on the VM itself. No license, no sign-in, and your logs do not leave the device.
 
-```powershell
-winget install Microsoft.FoundryLocal
-foundry run phi-4-mini
-```
+1. Type `C` in the list, then `1`.
+2. The tool asks before it installs Microsoft Foundry Local with winget. This is a preview version from Microsoft.
+3. Choose a model. The tool shows the size and the license of each model and marks the one that fits the memory of this computer.
+4. The tool downloads the model and tests it with a short question. After that it is used automatically.
 
-or Ollama with any small local model.
+Good to know:
+
+- The download needs the internet and, depending on the model, up to several GB of free space. The questions work without the internet.
+- On a VM without a graphics card an answer can take a few minutes. Small models make more mistakes, so check the answer.
+- If your company blocks winget, deploy "Microsoft Foundry Local" in another way. The tool finds it.
+- If you signed in to Copilot, Copilot is asked first. `-Ai Local` uses only the local AI.
+- Ollama works too: start it with any small local model and the tool finds it.
+- If you reset the VM to a snapshot, do this setup once before you take the snapshot.
+- Remove it: `foundry cache remove`, then `winget uninstall Microsoft.FoundryLocal`.
 
 ## Database of known errors
 
@@ -206,7 +215,7 @@ Keep the database somewhere else with `-DatabasePath`, one file per computer.
 
 If you change a script, sign again with `build\Sign-Tool.ps1` and run the setup again. With a certificate of your company: `build\Sign-Tool.ps1 -Thumbprint <thumbprint>`.
 
-Do not let Git or an editor change the line ends of the scripts, this breaks the signatures. The file `.gitattributes` takes care of it.
+Do not let Git or an editor change the line ends of the scripts, this breaks the signatures. The file `.gitattributes` in the repository takes care of it.
 
 ## Options
 

@@ -37,10 +37,8 @@ function Find-Copilot {
     param([string]$Path)
     $out = [pscustomobject]@{ Path = ''; Missing = $false; Problem = '' }
     if ($Path) { if (Test-Path -LiteralPath $Path -PathType Leaf) { $out.Path = (Resolve-Path -LiteralPath $Path).ProviderPath } else { $out.Problem = "File not found: $Path" }; return $out }
-    # The saved PATH is read too, because a new installation is not in the PATH of this window yet.
-    $dirs = "$env:Path;$([Environment]::GetEnvironmentVariable('Path', 'Machine'));$([Environment]::GetEnvironmentVariable('Path', 'User'))" -split ';' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ -and [IO.Path]::IsPathRooted($_) } | Select-Object -Unique
     $bad = ''
-    foreach ($d in $dirs) {
+    foreach ($d in (Get-ProgramFolder)) {
         # The launcher of VS Code is not the program itself, it can open an installer.
         if ($d -match 'copilot-shim') { continue }
         $f = Join-Path $d 'copilot.exe'
@@ -177,7 +175,7 @@ function Disconnect-Copilot {
 }
 
 function Show-CopilotMenu {
-    # Opened with C in the live list.
+    # Copilot part of the AI menu.
     param([string]$Path)
     if (-not (Get-CopilotSetting).On) { [void](Connect-Copilot $Path); return }
     Write-Host ''; Write-Host '  Copilot is on. It is asked when no article explains an error, and when you press C.' -ForegroundColor Green
@@ -187,41 +185,41 @@ function Show-CopilotMenu {
 # SIG # Begin signature block
 # MIIHIQYJKoZIhvcNAQcCoIIHEjCCBw4CAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDSF96VBuAa/dOV
-# V58YsxJPXS/xxsVjpcM0Wmn0j7RVWqCCBBAwggQMMIICdKADAgECAggpgRmsIonq
-# FDANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
-# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTI1NjI4WhcNMzExMjEyMTI1NjI4WjApMScw
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDMhg5TU/SeGvG+
+# P8GVe84SdEHElN6sNYsffpFxB87+EqCCBBAwggQMMIICdKADAgECAggIKauryask
+# MTANBgkqhkiG9w0BAQsFADApMScwJQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChz
+# ZWxmLXNpZ25lZCkwHhcNMjYxMjExMTMxMDI4WhcNMzExMjEyMTMxMDI4WjApMScw
 # JQYDVQQDEx5JbnR1bmUgQXBwIFdhdGNoIChzZWxmLXNpZ25lZCkwggGiMA0GCSqG
-# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDF1//uQb68/NhcpniPnsp8eVJJcmftK18l
-# UMTE4TpmkCm1vhxpqZwaAT1rIfOgKJaSqGmd1blhimS3AZ2ZrLjCV3rit33MEaJo
-# 4tC2QJE1fYW8Q/LjqkxtsdTPmNJk8dvSnigwA/dwCwgWmXoY+ffMZcV9vlR7vyzG
-# oSKuVHOur5QtwC6000lsfB4nVGMrTr5dpVHIzqQE/YUkjeWUg1DJ/ktRzNrItJXM
-# dZCuUMGGMWhXHa3AUETvQL/fCJ9wjy8Xh3DDkMuKti5OLoLHmMSJ/FDBdgSymeM/
-# CfpbuDTXcXlTO2MezqlvN1wNfpkzt1sJyRWDB7sDF9Ec2KkJzXDLlVP5UfsUwzfq
-# F3ifR2JeS4v7aYZmk8wNCOm9IF6L4H3+2B40GCtTMVqFTZ3Qf1f/cukwnO93QSQa
-# MMPwSh19CLias68VwXWKnUk4lCGq14wFzTJeF9ed7SpkqrbAm5BkDQnUfPFcfaol
-# pUDg9h62khvid22rQk8b8XJO9tK9dJkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
+# SIb3DQEBAQUAA4IBjwAwggGKAoIBgQDUTqh8RS+XSzeG4NXpG6bc8sZ0Qb4laUo3
+# vR79JF++2OVRaU1FVH24oL2J9xV/BwFz2TbtZtJhyP8l4IWqexYlNPjRHfDzQ7AO
+# G42l0EsmnclbZukiirYyC4xP8IVPcj7GwHdIcq7g18rWzB8WyvVMIpXfjYmwtuX5
+# RhIcOPE4iLEWQXl1BreBo0xyPpFM0UOjhohtthxF+2s2AcNSVMYLJnMeL+RKCrXh
+# nArVd6Pwh4KB05zFBGnBbq9GcgD96uzkV84IL6DCIzTkPoegRtWAfmFOzaL72Ilt
+# VquP25B9yDI8ZNPB+9S+1fk6/XvWHFkVoB81bAsbP/is34aRtVA0lGWuxaacP4wU
+# b1bLN+vySTSvm4Gybmsr+J4/HsXYyzxXpJPUdFMU0qTlXTi2I8XXhUctR21JCqx+
+# v7DMMPA4lSYwW1tcDIDCHRQxYvD5k035F1fT9NI6DhzqksvNuapBWrNY7qFJXCJA
+# E3lNHzpr3/GweAov4umBKqg1OG7mwLkCAwEAAaM4MDYwDAYDVR0TAQH/BAIwADAO
 # BgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwMwDQYJKoZIhvcN
-# AQELBQADggGBALBnOpA5YEG5/5YM7VRQxDcYDB10el9c64gnmqGbbndW8jY+FVRS
-# KQ6RdBb1fspiw0L9hcOmfsJO0NXiU9bPd9DIiIZNl7/9uoEUUMJKx3p7NRSF7NKE
-# kzSw56SC9kioeYx46S9UZym+krCiiEFVFg8hl8tjln4IHVo+J/eeY8yjj284i40t
-# 2dHQNSu+EwI6nl+KwPA8HfzdvBeg+rhWVRNTgmjJyZ3GrwB6piYl4pb4tQ3TO7n/
-# MdzgMmCYbba3gzEuyeLvfIVPvgfN1ra04bwAGaElPDJ5idZaVAcTswsi7LRPDYFV
-# 8jfiIVWPQ2vltZHZbkP2ezFQYOjPUxAvlSajb6xK9Sowb4F55fosIYMw11mrFrYo
-# L8CL1XEigvpjfg12aiEJbNZGJZGrk+o5doz8gjY+RkKYuWGDhjsIthW8Lv0Dd4V1
-# FQc8t6f5xnTiDKLErOT6zoQGEZU/i1pviW1QbEjzKC3ZSW3Ls7BuqMcp3zLWFmGX
-# YL0deHrkgewN7jGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
-# YXRjaCAoc2VsZi1zaWduZWQpAggpgRmsIonqFDANBglghkgBZQMEAgEFAKCBhDAY
+# AQELBQADggGBAL7eY8ETTPLnhjNZ/SthvgvKZDWOSWp+DNFtcYNu8o6hEkYbIrsv
+# yiOuVK3RvEzkyGlTh4JTr9abSMKJ7eX1lTnary1UuQCDx0lmfxrgoV1y9l2CAJU0
+# UUbJAF5XCUSY+NOcHUKrKSk454gUvJa7O07v+EHi7NluE7zOrjEcKuIG0BCq0MaH
+# ktbzlGrIpU1otEEw+ZFFmbd6KVexF8kr/9GU4rsKyAW2JAkeWlZsrSe7SceWjW98
+# lZxpafmF2IxrndwXtR1QqTWvJYnBz6ppiGME0RcBx3C1ej1rWmL4+Iv+wKcdFynh
+# 3SP2UXDy3jj7dfefcdN7q87/+WcSGomz5wTMFH5tvmDIkLznMxC7yufT7pFc07vt
+# RRng8TbfhXjMp7pV/try75gSHT6yT3wnnQT6lgQEbuOv0dmNSpTXpYHJRbsWHJE1
+# +s2uESDx+f6UW5gY3MLq7ZCwuOPp+DjZ5iduWjl0PxUjaL/BGx+PNi+oV6toOBGy
+# 4/O9RTAw4J2kqjGCAmcwggJjAgEBMDUwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBX
+# YXRjaCAoc2VsZi1zaWduZWQpAggIKauryaskMTANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCC/psJR4qQTZR1iD+mMjRiV44vMnULfsg+SvwxZ95QgszANBgkqhkiG9w0BAQEF
-# AASCAYC6c/IGjrPyOb2Tef9gx7r/0HAAPsoqKaEwU3q1O7UbQvP/q5p9nnC7cbJ/
-# KQ3BhBx0I2vd3MTxlxScllVxN9Bian4tat+RX6Qm5omR3/Iz3tkjtt3HDhqTepmg
-# oEe3obtZH8DW1yAVh25RA5emeOzt3OcBMWbzUFfDYkgwbNVGFmnl5pL4bHD9hIAK
-# VZYLijqVgdMpvtGQ8Bb2CfoumR1M9krd0XL3pLTjfypZyQ1JRm0TXYqXdeYuHkWI
-# mHBEKrtPL6eaGK7gf3ALeKYbvrRE8ZBIz8oK4cyVNMs9DeMLiL1EdLLWLx51LUVv
-# GfyIFh3mq/otH3HjZDMzP9Pa1JYyjwTtugaHtIZmZ9yoxgAOrrO4ZAETffElX4uw
-# o0/kOpUyYgU/vN+iZCzvngcfAepUeyXrTQ/zv7WmyFEdAvPRxC4vIMuI9KCQSGCs
-# WgEox9teJZqGSl/R8a6IYzUzXzAulcCbmxoDbKO4yP4BltJJFsdKnDD3Nlp9bUyF
-# xZeLvII=
+# BCDCvXKU+BAkXsi0RCyT34HX6Zi4RVXwQMj1HOPCoFFiVjANBgkqhkiG9w0BAQEF
+# AASCAYCisXXLDKWTp3rY7SQjLQDTNwisBt2Vak6ZSfn5lWVKxlpzRnTJqczud+vw
+# juAsAp6baOb0tl5zKj3ZemLCl008OFs7ECh+TuUBVxQHXkAu0599au6eDyDb70ug
+# Lg2XrEeW0NdVcdf0SCv99jTwLxUrUpyfM641nAd9pp1ocWycV2+sMVNVavvI5MG2
+# ZflHPnJCikgxRyuXVkiMXPF42Zl/TFsqQbqSHbwGG8yJ+9EozXDosHu/yHiHjp6v
+# XqF1thhnw7+rEelG1vng8chCxe5zt75dIABgMxgFEfzkC+8uvJ/0eySRM25o54id
+# NvwwsBs/FdoB5c3ymKIvsdsaLiMo1hWwcDijY2qIlClYOtp1KQqg4kQus9HcQtZT
+# NJn051EaWpClZvf4RAm3X6Nnv/a4dHtRRuiNwGX+SuDdg6ZpgKxvD1BMy6x5AVyk
+# TF8wnoYa8/jmfbQGRc4iQYXBX7Rr0aQZlmFhmmJk/lBqyLMLt3yRFRXbr7Xf6mD9
+# WaXlmVg=
 # SIG # End signature block
